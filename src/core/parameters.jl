@@ -5,6 +5,11 @@
 using Dates
 using Printf
 
+# Projecting a quadratic product requires Gauss exactness through degree 3L
+# and a longitude grid on which order 2m cannot wrap onto a retained order.
+dealiased_nlat(lmax) = (3 * lmax) ÷ 2 + 1
+dealiased_nlon(mmax) = 3 * mmax + 1
+
 """
     SolverParameters
 
@@ -20,8 +25,8 @@ Base.@kwdef struct SolverParameters
     nr_inner::Int = 16
     lmax::Int = 32
     mmax::Int = 32
-    nlat::Int = 64
-    nlon::Int = 128
+    nlat::Int = max(64, dealiased_nlat(lmax))
+    nlon::Int = max(128, dealiased_nlon(mmax))
     radial_bandwidth::Int = 4
     radius_ratio::Float64 = 0.35
     r_outer::Float64 = 1.0
@@ -86,6 +91,9 @@ Base.@kwdef struct SolverParameters
     internal_heating::Union{Nothing, Float64, Function} = nothing
     compositional_source::Union{Nothing, Float64, Function} = nothing
 end
+
+# In magnetic-diffusion units the momentum mass is η/(2ΩD²).
+velocity_mass(p::SolverParameters) = p.Ek / p.Pm
 
 function _parameter_rank0()
     return !isdefined(@__MODULE__, :get_rank) || get_rank() == 0
@@ -192,13 +200,15 @@ function _parameter_errors_warnings(params::SolverParameters)
     if params.nlat < params.lmax + 1
         push!(errors,
             "nlat = $(params.nlat) must be >= lmax+1 = $(params.lmax + 1) for the transform")
-    elseif params.nlat < 2 * params.lmax
-        push!(warnings, "nlat = $(params.nlat) < 2*lmax = $(2 * params.lmax); may cause aliasing")
+    elseif params.nlat < dealiased_nlat(params.lmax)
+        push!(warnings, "quadratic aliasing in latitude: use nlat >= $(dealiased_nlat(params.lmax))")
     end
 
     if params.nlon < 2 * params.mmax + 1
         push!(errors,
             "nlon = $(params.nlon) must be >= 2*mmax+1 = $(2 * params.mmax + 1) (Nyquist) for the transform")
+    elseif params.nlon < dealiased_nlon(params.mmax)
+        push!(warnings, "quadratic aliasing in longitude: use nlon >= $(dealiased_nlon(params.mmax))")
     end
 
     if !(params.geometry in (:shell, :ball))

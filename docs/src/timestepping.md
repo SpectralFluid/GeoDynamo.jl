@@ -24,12 +24,12 @@ magnetohydrodynamic simulations: `CNAB2`, `ExponentialRungeKutta2`, and
 The geodynamo equations contain both linear diffusion terms, advanced
 implicitly, and explicit forcing terms such as advection, Coriolis, buoyancy,
 and Lorentz force. GeoDynamo.jl uses magnetic-diffusion time units, and the
-velocity update keeps the Ekman number `E == Ek` as the mass coefficient on
-the time derivative.
+momentum mass coefficient is `M = E/Pm` with `E = Ek`. Pressure is eliminated
+by the toroidal and poloidal projections.
 
 **Velocity:**
 ```math
-E \frac{\partial \mathbf{u}}{\partial t}
+M \frac{\partial \mathbf{u}}{\partial t}
 = \underbrace{E \nabla^2 \mathbf{u}}_{\text{viscous diffusion}}
 + \underbrace{\mathbf{N}_u(\mathbf{u}, \mathbf{B}, T, C)}_{\text{explicit forcing}}
 ```
@@ -37,11 +37,11 @@ E \frac{\partial \mathbf{u}}{\partial t}
 The explicit momentum forcing assembled by the code is
 ```math
 \mathbf{N}_u =
-E(\mathbf{u}\times\boldsymbol{\omega})
+M(\mathbf{u}\times\boldsymbol{\omega})
 -\hat{\mathbf{z}}\times\mathbf{u}
 +\frac{Pm}{Pr}Ra\,rT\,\hat{\mathbf{r}}
 +\frac{Pm}{Sc}Ra_C\,rC\,\hat{\mathbf{r}}
-+\frac{1}{Pm}(\nabla\times\mathbf{B})\times\mathbf{B},
++(\nabla\times\mathbf{B})\times\mathbf{B},
 \qquad \boldsymbol{\omega}=\nabla\times\mathbf{u}.
 ```
 
@@ -63,7 +63,7 @@ N_T = -\mathbf{u}\cdot\nabla T + Q_T.
 
 `Q_T` is the optional internal-heating/source profile. The compositional field,
 when enabled, follows the same scalar form with diffusivity `Pm/Sc` and
-`N_C = -\mathbf{u}\cdot\nabla C`.
+`N_C = -\mathbf{u}\cdot\nabla C + Q_C`, where `Q_C` is the compositional source.
 The magnetic and compositional terms are omitted from the velocity forcing when
 those fields are disabled.
 
@@ -77,11 +77,11 @@ those fields are disabled.
 For incompressible flow (∇·**u** = 0) and solenoidal magnetic fields (∇·**B** = 0), vector fields are decomposed into **toroidal** and **poloidal** scalar potentials:
 
 ```math
-\mathbf{u} = \nabla \times (\mathcal{T} \hat{\mathbf{r}}) + \nabla \times \nabla \times (\mathcal{P} \hat{\mathbf{r}})
+\mathbf{u} = -\nabla \times (r\mathcal{T} \hat{\mathbf{r}}) + \nabla \times \nabla \times (\mathcal{P} \hat{\mathbf{r}})
 ```
 
 ```math
-\mathbf{B} = \nabla \times (T \hat{\mathbf{r}}) + \nabla \times \nabla \times (P \hat{\mathbf{r}})
+\mathbf{B} = -\nabla \times (rT \hat{\mathbf{r}}) + \nabla \times \nabla \times (P \hat{\mathbf{r}})
 ```
 
 where:
@@ -96,21 +96,21 @@ Taking the toroidal and poloidal components of the momentum equation yields sepa
 
 **Toroidal velocity (𝒯):**
 ```math
-E\frac{\partial \mathcal{T}}{\partial t}
-= E \left( \nabla^2 - \frac{\ell(\ell+1)}{r^2} \right) \mathcal{T}
+M\frac{\partial \mathcal{T}}{\partial t}
+= E \nabla^2_\ell \mathcal{T}
 + N_{\mathcal{T}}
 ```
 
 **Poloidal velocity (𝒫):**
 ```math
-E(\partial_t - D_{\ell})W = N_W,
+(M\partial_t - E D_{\ell})W = N_W,
 \qquad W = D_{\ell}\mathcal{P}
 ```
 
 where:
-- `E` is the Ekman number and velocity mass coefficient in magnetic time units
-- `N_𝒯` and `N_𝒫` contain the nonlinear terms (Coriolis, advection, Lorentz force, buoyancy)
-- `W = D_ℓ𝒫` is the solver's poloidal split variable
+- `E` is the Ekman number and `M = E/Pm` is the velocity mass coefficient
+- `N_𝒯` and `N_W` contain the nonlinear terms (Coriolis, advection, Lorentz force, buoyancy)
+- `W = D_ℓ𝒫` uses the poloidal operator `D_ℓ = ∂²/∂r² − ℓ(ℓ+1)/r²`
 - The radial Laplacian operator in spectral space is:
 ```math
 \nabla^2_\ell = \frac{\partial^2}{\partial r^2} + \frac{2}{r}\frac{\partial}{\partial r} - \frac{\ell(\ell+1)}{r^2}
@@ -122,12 +122,12 @@ The induction equation similarly splits into toroidal and poloidal components.
 
 **Toroidal magnetic field (T):**
 ```math
-\frac{\partial T}{\partial t} = \left( \nabla^2 - \frac{\ell(\ell+1)}{r^2} \right) T + [\nabla \times (\mathbf{u} \times \mathbf{B})]_T
+\frac{\partial T}{\partial t} = \nabla^2_\ell T + [\nabla \times (\mathbf{u} \times \mathbf{B})]_T
 ```
 
 **Poloidal magnetic field (P):**
 ```math
-\frac{\partial P}{\partial t} = \left( \nabla^2 - \frac{\ell(\ell+1)}{r^2} \right) P + [\nabla \times (\mathbf{u} \times \mathbf{B})]_P
+\frac{\partial P}{\partial t} = D_\ell P + [\nabla \times (\mathbf{u} \times \mathbf{B})]_P
 ```
 
 where:
@@ -140,19 +140,19 @@ Temperature and composition are **scalar** fields—they do not have toroidal/po
 
 **Temperature:**
 ```math
-\frac{\partial \Theta}{\partial t} = \frac{Pm}{Pr} \nabla^2 \Theta - \mathbf{u} \cdot \nabla \Theta
+\frac{\partial \Theta}{\partial t} = \frac{Pm}{Pr} \nabla^2 \Theta - \mathbf{u} \cdot \nabla \Theta + Q_T
 ```
 
 **Composition (if enabled):**
 ```math
-\frac{\partial C}{\partial t} = \frac{Pm}{Sc} \nabla^2 C - \mathbf{u} \cdot \nabla C
+\frac{\partial C}{\partial t} = \frac{Pm}{Sc} \nabla^2 C - \mathbf{u} \cdot \nabla C + Q_C
 ```
 
 ### Summary of Timestepped Fields
 
 | Field | Type | Components | Diffusivity Coefficient |
 |:------|:-----|:-----------|:------------------------|
-| Velocity | Vector | 𝒯 (toroidal), 𝒫 (poloidal) | `E` |
+| Velocity | Vector | 𝒯 (toroidal), 𝒫 (poloidal) | `Pm` |
 | Magnetic | Vector | T (toroidal), P (poloidal) | `1.0` |
 | Temperature | Scalar | Θ | `Pm/Pr` |
 | Composition | Scalar | C | `Pm/Sc` |
@@ -178,6 +178,19 @@ This allows large timesteps limited only by the CFL condition on advection, not 
 
 ---
 
+## Christensen dynamo benchmark
+
+The Case 1 driver starts from the published temperature and magnetic fields, with a stationary fluid, no-slip walls and an insulating inner core. The full run advances 15 viscous diffusion times and checks kinetic energy, magnetic energy, equatorial temperature, azimuthal velocity, meridional magnetic field and drift frequency. The short run exercises initialization, evolution and sampling. [Christensen et al. (2001), equations 9–12 and Table 2](https://www.ipgp.fr/~aubert/benchmark.pdf)
+
+```sh
+julia --project=. scripts/christensen_benchmark_case1.jl smoke
+julia --project=. scripts/christensen_benchmark_case1.jl full
+```
+
+The package tests also compare both energies at 0.02 viscous diffusion times on the same degree-16, 33-point radial grid as the independent MagIC run. [MagIC Case 1 reference data](https://github.com/magic-sph/magic/tree/ec661ed4fc8412c2cfbb756e4856226a72f882bc/samples/dynamo_benchmark)
+
+A saturated-state comparison used XSHELLS 2.13 to evolve the published initial condition for 15 viscous times at degree 47 with 96 radial points, then for another 0.7 viscous times at degree 63 with 241 radial points. GeoDynamo continued the resulting field for 1,000 steps at degree 64 with 65 radial points and a magnetic-time step of `1e-5`. At the endpoint, kinetic energy was 30.75481, magnetic energy was 626.01022, temperature was 0.373412, azimuthal velocity was −7.62546, meridional magnetic field was −4.92544 and drift frequency was −3.10247. All six fell within the published uncertainties. Magnetic energy lay 0.00022 above the lower limit of 626.01. [XSHELLS](https://nschaeff.bitbucket.io/xshells/) · [Standard insulating solution in Matsui et al. (2016)](https://doi.org/10.1002/2015GC006159)
+
 ## CNAB2: Crank–Nicolson Adams–Bashforth 2
 
 *The workhorse scheme for production simulations.*
@@ -194,7 +207,10 @@ Rearranging:
 \underbrace{(I - \theta \Delta t L)}_{A} u^{n+1} = \underbrace{(I + (1-\theta) \Delta t L) u^n + \Delta t \left(\frac{3}{2} N^n - \frac{1}{2} N^{n-1}\right)}_{\text{RHS}}
 ```
 
-where θ = 0.5 gives classic Crank–Nicolson (second-order, A-stable).
+These expressions use a constant timestep. For a step of length `h` after a
+step of length `k`, the explicit weights are `1 + h/(2k)` and `−h/(2k)`.
+The first step uses the current forcing alone. Choosing θ = 0.5 gives
+second-order Crank–Nicolson for the linear term.
 
 ### Implementation
 

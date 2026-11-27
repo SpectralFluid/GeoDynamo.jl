@@ -84,9 +84,9 @@ const FINALIZE_MPI_NCWRITE = get(ENV, "GEODYNAMO_TEST_MPI_FINALIZE", "true") == 
             @test Array(d["r"][:]) ≈ radial_nodes atol = 1e-12
             @test !(Array(d["r"][:]) ≈ collect(range(0.35, 1.0, length = nr)))
 
-            # (3a) latitude coordinate is labelled truthfully and matches config.
-            @test d["theta"].attrib["long_name"] == "latitude"
-            @test Array(d["theta"][:]) ≈ Float64.(cfg.theta_grid) atol = 1e-12
+            # (3a) colatitude coordinate is labelled truthfully and matches config.
+            @test d["theta"].attrib["long_name"] == "colatitude"
+            @test Array(d["theta"][:]) ≈ acos.(cfg.sht_config.x) atol = 1e-12
 
             # (3b) physical field values and shape round-trip exactly.
             T_out = Array(d["temperature"][:, :, :])

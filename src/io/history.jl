@@ -39,7 +39,7 @@ function write_fields!(state, tracker::TimeTracker,
     end
 
     # Only now extract the (expensive) field copies
-    fields = extract_all_fields(state)
+    fields = sr ? extract_all_fields(state) : _history_fields(state)
     resolved_shtns_config = shtns_config === nothing && hasproperty(state, :runtime) ?
                             getproperty(state.runtime, :shtns_config) : shtns_config
     resolved_pencils = pencils === nothing && resolved_shtns_config !== nothing ?
@@ -49,6 +49,8 @@ function write_fields!(state, tracker::TimeTracker,
         fields, tracker, metadata, config, resolved_shtns_config, resolved_pencils;
         geometry = geometry, radius_ratio = radius_ratio, radial_grid = resolved_radial_grid)
 end
+
+_history_fields(state) = extract_all_fields(state)
 
 """
     resolved_state_radial_grid(state, radial_grid)
@@ -93,19 +95,11 @@ function write_fields!(fields::Dict{String, Any}, tracker::TimeTracker,
         return false
     end
 
-    # Rank 0 ensures output directory exists
-    if rank == 0 && !isdir(config.output_dir)
-        try
+    if should_output || (!tracker.grid_file_written && config.include_grid)
+        _on_output_root(comm) do
             mkpath(config.output_dir)
-            println("Rank 0: Created output directory: $(config.output_dir)")
-        catch e
-            error("Failed to create output directory '$(config.output_dir)': $e")
-        end
-        if !isdir(config.output_dir)
-            error("Output directory '$(config.output_dir)' does not exist after mkpath()")
         end
     end
-    MPI.Barrier(comm)
 
     # Extract field information
     field_info = extract_field_info(fields, shtns_config, pencils;
@@ -113,9 +107,10 @@ function write_fields!(fields::Dict{String, Any}, tracker::TimeTracker,
 
     # Write grid file once (rank 0 only)
     if !tracker.grid_file_written && config.include_grid
-        write_grid_file!(config, field_info, shtns_config, metadata; geometry = geometry)
+        _on_output_root(comm) do
+            write_grid_file!(config, field_info, shtns_config, metadata; geometry = geometry)
+        end
         tracker.grid_file_written = true
-        MPI.Barrier(comm)
     end
 
     # Regular output - all ranks write collectively to single file
@@ -158,6 +153,7 @@ function write_fields!(fields::Dict{String, Any}, tracker::TimeTracker,
             close(ds)
         end
 
+        update_tracker!(tracker, current_time, config, true, false)
         write_duration = time() - write_start_time
         if rank == 0 && isfile(filename)
             file_size = filesize(filename) / (1024*1024)
@@ -168,21 +164,12 @@ function write_fields!(fields::Dict{String, Any}, tracker::TimeTracker,
 
     # Restart file
     if should_restart
-        # A restart must be a faithful, lossless continuation of the run, so it is
-        # always written at Float64 regardless of the (possibly Float32) history
-        # `output_precision`. Only the restart config is overridden here; the
-        # history write above keeps the caller's precision untouched.
-        # The true radial collocation grid is also threaded through so the stored
-        # "r" coordinate matches the solver's Chebyshev nodes instead of the
-        # equispaced fallback fabricated when `radial_grid` is missing.
-        write_restart!(fields, tracker, metadata, with_output_precision(config, Float64), pencils;
+        write_restart!(fields, tracker, metadata, config, pencils;
             shtns_config = shtns_config,
             geometry = geometry, radius_ratio = radius_ratio,
-            radial_grid = radial_grid, did_output = should_output)
+            radial_grid = radial_grid)
+        update_tracker!(tracker, current_time, config, false, true)
     end
-
-    # Update tracker
-    update_tracker!(tracker, current_time, config, should_output, should_restart)
 
     if rank == 0 && should_output
         println("Next output: $(round(tracker.next_output_time, digits=6))")

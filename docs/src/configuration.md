@@ -70,7 +70,7 @@ GeoDynamo.Simulation
 
 ### SHTnsKit Transform Options
 
-These flags control SHTnsKit v1.1.15 optimizations (set in `transforms/spectral.jl`):
+GeoDynamo defines its SHTnsKit transform options in `transforms/spectral.jl`.
 
 | Flag | Default | Effect |
 |:-----|:--------|:-------|
@@ -98,8 +98,8 @@ See [Spherical Harmonics](shtnskit.md) for the complete transform API.
 | Parameter | Symbol | Description |
 |:----------|:-------|:------------|
 | `radius_ratio` | — | Inner-to-outer radius ratio (shell geometry) |
-| `Ra` | Ra | Thermal Rayleigh number |
-| `RaC` | Ra_C | Compositional Rayleigh number |
+| `Ra` | Ra | Modified thermal Rayleigh number |
+| `RaC` | Ra_C | Modified compositional Rayleigh number (zero for passive transport) |
 | `Ek` | E | Ekman number |
 | `Pr` | Pr | Prandtl number |
 | `Pm` | Pm | Magnetic Prandtl number |

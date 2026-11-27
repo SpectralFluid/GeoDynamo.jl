@@ -24,9 +24,8 @@ the toroidal/poloidal arrays (see the file header); on entry `*.spec_*` is the
 field and `*.prev_nl_*` the previous nonlinear term, on exit `*.spec_*` is the
 updated field and `*.prev_nl_*` holds THIS step's nonlinear term (rolled over).
 `nlops` carries the nonlinear/curl operators, `influence` the poloidal 2×2
-correction operators.  `inv_dt = E/dt` and the per-l `lin` operators must already
-carry the mass coefficient `E` (so 5c reproduces the velocity RHS); `linear_weight
-= 1−θ`.  Coupling kwargs (thermal/compositional buoyancy, Lorentz) are forwarded
+correction operators. Supply the mass-scaled inverse step M/dt with M = Ek/Pm.
+The linear operators carry viscous coefficient Ek and `linear_weight = 1−θ`.  Coupling kwargs (thermal/compositional buoyancy, Lorentz) are forwarded
 to [`gpu_velocity_nonlinear!`](@ref); omit them for the velocity-only step.  All
 arrays on the same backend.
 
@@ -57,7 +56,7 @@ function gpu_velocity_field_step!(tor, pol, config, nlops, influence,
     gpu_velocity_nonlinear!(nlt_r, nlt_i, nlp_r, nlp_i,
         tor.spec_r, tor.spec_i, pol.spec_r, pol.spec_i, config,
         nlops.d1, nlops.d2, nlops.lfac, nlops.rinv, nlops.rinv2, nlops.rscale,
-        nlops.sinθ, nlops.cosθ, nlops.E, lmax, bw;
+        nlops.sinθ, nlops.cosθ, get(nlops, :mass_coeff, nlops.E), lmax, bw;
         T_phys = T_phys, thermal_factor = thermal_factor,
         r_vec = r_vec === nothing && hasproperty(nlops, :r) ? nlops.r : r_vec,
         C_phys = C_phys, comp_factor = comp_factor,
@@ -117,7 +116,7 @@ One CNAB2 step of the Stage-4B poloidal W-split for ONE split-complex component
 the CPU `_apply_poloidal_wsplit_cnab2!` (physics/velocity/solver.jl):
 
 1. `W = D_pol·P`, `LW = Ek·D_pol·W`
-2. `rhs = (Ek/dt)·W + (1−θ)·LW + 1.5·nl − 0.5·prev_nl`   (`nl` carries N_W)
+2. `rhs = (M/dt)·W + (1−θ)·LW + 1.5·nl − 0.5·prev_nl`   (`nl` carries N_W)
 3. `W⁺ = A_W⁻¹·rhs` (banded LU per degree)
 4. Dirichlet P-recovery: zero `W⁺` endpoint rows, `P⁺ = A_P⁻¹·W⁺`
 5. endpoint-residual influence correction:
@@ -125,7 +124,7 @@ the CPU `_apply_poloidal_wsplit_cnab2!` (physics/velocity/solver.jl):
    `P_new = P⁺ + a₁·h₁ + a₂·h₂`; the `l = 0` plane carries no poloidal flow.
 
 `ws` is the device-state `wsplit` operator pack (see `_build_wsplit_pack`).
-`inv_dt = Ek/dt` (the same mass-scaled value the toroidal CNAB2 uses) and
+`inv_dt = M/dt` (the same mass-scaled value the toroidal CNAB2 uses) and
 `linear_weight = 1−θ`.  `P_new` must not alias `P`/`nl`/`prev_nl`.
 """
 function gpu_poloidal_wsplit_advance!(P_new, P, nlv, prev_nl, wsplit,

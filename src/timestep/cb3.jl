@@ -153,7 +153,7 @@ function _get_or_build_cb3_poloidal_split!(state::SolverState{T, <:AbstractArchi
     caches = state.timestep_caches
     cached = caches.cb3_poloidal_split[stage]
     cached === nothing || return cached::PoloidalSplitMatrices{T}
-    # W-advance system (Ek/dt) I − β·(Ek·D_pol) with the FULL step dt; split.w_linear
+    # W-advance system (M/dt) I − β·(Ek·D_pol) with the FULL step dt; split.w_linear
     # carries Ek·D_pol for the explicit α·(Ek·D_pol)·W term.
     split = create_velocity_poloidal_split_matrices(
         state.runtime.shtns_config,
@@ -161,6 +161,7 @@ function _get_or_build_cb3_poloidal_split!(state::SolverState{T, <:AbstractArchi
         state.parameters.Ek,
         state.parameters.timestep;
         velocity_bc_code = velocity_bc,
+        mass_coeff = velocity_mass(state.parameters),
         theta = beta,
         T = T,
         ball = state.parameters.geometry === :ball,
@@ -223,7 +224,7 @@ function _cb3_apply_velocity_toroidal_stage!(state::SolverState{T, <:AbstractArc
         gamma,
         zeta,
         alpha;
-        mass_coeff = state.parameters.Ek,
+        mass_coeff = velocity_mass(state.parameters),
         work = radial_work,
     )
     solver_solve_velocity_implicit_step!(
@@ -255,7 +256,7 @@ function _cb3_apply_poloidal_wsplit_stage!(state::SolverState{T, <:AbstractArchi
         "RungeKutta3 poloidal W-split requires the radial axis fully local " *
         "(got $(length(r_range)) of $nr levels)")
 
-    inv_stage_dt = T(state.parameters.Ek / state.parameters.timestep)
+    inv_stage_dt = T(split.mass_coeff / state.parameters.timestep)
     γT = T(gamma)
     ζT = T(zeta)
     αT = T(alpha)

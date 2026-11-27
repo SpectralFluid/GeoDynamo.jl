@@ -122,6 +122,8 @@ function initialize_solver_fields!(state::SolverState{T, <:AbstractArchitecture}
     initialize_magnetic_field!(state)
     initialize_composition_field!(state)
 
+    state.runtime.timestep_state.needs_ab2_bootstrap = true
+    state.runtime.timestep_state.previous_dt = 0.0
     reset_solver_clock!(state; time = state.parameters.start_time, step = 0)
     _synchronize_solver_views!(state)
     state.is_initialized = true
@@ -393,6 +395,7 @@ end
 Advance the runtime clock after a timestep and refresh solver views.
 """
 function finalize_solver_step!(state::SolverState, step::Int)
+    state.runtime.timestep_state.previous_dt = state.parameters.timestep
     state.runtime.timestep_state.time = state.time + state.parameters.timestep
     state.runtime.timestep_state.step = step
     _synchronize_solver_views!(state)

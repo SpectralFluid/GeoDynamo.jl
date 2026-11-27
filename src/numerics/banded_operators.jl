@@ -125,14 +125,15 @@ function solve_banded!(x::Vector{T}, lu::BandedLU{T}, b::Vector{T}) where {T}
 end
 
 function create_derivative_matrix(::Type{T}, order::Int, domain::RadialDomain) where {T}
-    # Create finite difference matrix for given derivative order
-    N = domain.N
-    bandwidth = isempty(domain.dr_matrices) ?
-                error("create_derivative_matrix: cannot infer bandwidth — " *
-                      "domain.dr_matrices is empty; ensure the domain was " *
-                      "constructed with pre-computed derivative matrices") :
-                (size(domain.dr_matrices[1], 1) - 1) ÷ 2
-    calc_T = promote_type(T, eltype(domain.r))
+    isempty(domain.dr_matrices) && error("create_derivative_matrix: domain has no derivative matrices")
+    bandwidth = (size(domain.dr_matrices[1], 1) - 1) ÷ 2
+    return create_derivative_matrix(T, order, view(domain.r, 1:domain.N, 4), bandwidth)
+end
+
+function create_derivative_matrix(::Type{T}, order::Int, nodes::AbstractVector,
+        bandwidth::Int) where {T}
+    N = length(nodes)
+    calc_T = promote_type(T, eltype(nodes))
 
     # Initialize banded matrix storage
     data = zeros(T, 2*bandwidth + 1, N)
@@ -145,8 +146,8 @@ function create_derivative_matrix(::Type{T}, order::Int, domain::RadialDomain) w
 
         # Vandermonde matrix for interpolation
         V = ones(calc_T, stencil_size, stencil_size)
-        points = calc_T.(domain.r[left:right, 4])  # r values
-        center = calc_T(domain.r[n, 4])
+        points = calc_T.(nodes[left:right])  # r values
+        center = calc_T(nodes[n])
 
         for j in 2:stencil_size
             for i in 1:stencil_size

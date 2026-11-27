@@ -11,13 +11,12 @@
 # `raw_spheroidal = true` is the tangential-basis primitive: synthesis feeds the
 # stored coefficients verbatim as S; analysis stores the raw sphtor S in the
 # poloidal slot (used by the Stage-4 force/induction projections).
-# The AbstractMatrix methods call the always-available serial CPU sphtor
-# transform; the CUDA extension adds CuArray methods → gpu_*_sphtor. v_r reuses
+# SHTnsKit dispatches tangential transforms on the matrix storage. v_r reuses
 # Phase 1's _scalar_synth/_scalar_anal; the radial coupling reuses Phase 5a's
 # gpu_batched_banded_matvec!.
 # =============================================================================
 
-# CPU path (always available). Returns (vt, vp) / (S, T).
+# Returns (vt, vp) / (S, T) on the input device.
 _vector_synth_sphtor(cfg_sht, S::AbstractMatrix, T::AbstractMatrix) =
     SHTnsKit.synthesis_sphtor(cfg_sht, S, T; real_output = true)
 _vector_anal_sphtor(cfg_sht, vt::AbstractMatrix, vp::AbstractMatrix) =

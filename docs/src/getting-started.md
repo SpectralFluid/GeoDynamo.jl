@@ -189,7 +189,7 @@ run!(sim)
 GeoDynamo.jl solves the Boussinesq MHD equations in a rotating spherical shell:
 
 ```math
-E \frac{\partial \boldsymbol{u}}{\partial t}
+\frac{E}{Pm} \frac{\partial \boldsymbol{u}}{\partial t}
 = E\nabla^2\boldsymbol{u}
 + \boldsymbol{N}_u(\boldsymbol{u}, \boldsymbol{B}, T, C)
 ```
@@ -222,7 +222,7 @@ magnetic-diffusion time scaling used by the solver.
 !!! info "Toroidal-Poloidal Decomposition"
     Fields are represented as:
     ```math
-    \boldsymbol{u} = \nabla \times (T \hat{r}) + \nabla \times \nabla \times (P \hat{r})
+    \boldsymbol{u} = -\nabla \times (rT \hat{r}) + \nabla \times \nabla \times (P \hat{r})
     ```
     This automatically satisfies the divergence-free constraint.
 

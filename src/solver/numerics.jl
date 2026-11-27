@@ -659,11 +659,7 @@ end
     return buffers.sht_plan::Union{SHTnsKit.SHTPlan, Nothing}
 end
 
-@inline function transform_arch(config)
-    device = config._buffers.transform_device
-    device isa AbstractArchitecture && return device
-    return SHTnsKit.is_gpu_config(config.sht_config) ? GPU(device) : CPU()
-end
+@inline transform_arch(config) = something(config._buffers.transform_device, CPU())
 
 @inline uses_gpu(config) = !(transform_arch(config) isa CPU)
 
@@ -1460,8 +1456,6 @@ function compute_velocity_body_forces!(
         domain,
         params::SolverParameters
 ) where {T}
-    E = params.Ek
-    Pm = params.Pm   # Lorentz force; buoyancy prefactors moved to the spectral inject
 
     v_r = parent(velocity_fields.velocity.r_component.data)
     v_θ = parent(velocity_fields.velocity.θ_component.data)
@@ -1477,18 +1471,10 @@ function compute_velocity_body_forces!(
 
     config = velocity_fields.velocity.r_component.config
     local_size = size(v_r)
-    r_range = local_range(config.pencils.r, 3)
     θ_range = local_range(config.pencils.r, 1)
 
-    adv_coeff = T(E)
+    adv_coeff = T(velocity_mass(params))
     @inbounds Threads.@threads for k in 1:local_size[3]
-        r_idx = k + first(r_range) - 1
-        if r_idx <= domain.N
-            r = domain.r[r_idx, 4]
-        else
-            r = 1.0
-        end
-
         for j in 1:local_size[2]
             @simd for i in 1:local_size[1]
                 theta_idx_global = θ_range[i]
@@ -1530,7 +1516,7 @@ function compute_velocity_body_forces!(
     # domain.r[:,4]; that exact form is reproduced spectrally.)
 
     if magnetic_field !== nothing
-        solver_add_lorentz_force!(velocity_fields, magnetic_field, Pm)
+        solver_add_lorentz_force!(velocity_fields, magnetic_field)
     end
 
     return velocity_fields
@@ -1550,7 +1536,7 @@ function scalar_field_data_and_config(field)
     error("Unsupported solver scalar field container: $(typeof(field))")
 end
 
-function solver_add_lorentz_force!(velocity_fields, magnetic_field, Pm::Float64)
+function solver_add_lorentz_force!(velocity_fields, magnetic_field)
     j_r = parent(magnetic_field.current.r_component.data)
     j_θ = parent(magnetic_field.current.θ_component.data)
     j_φ = parent(magnetic_field.current.φ_component.data)
@@ -1563,12 +1549,11 @@ function solver_add_lorentz_force!(velocity_fields, magnetic_field, Pm::Float64)
     adv_θ = parent(velocity_fields.advection_physical.θ_component.data)
     adv_φ = parent(velocity_fields.advection_physical.φ_component.data)
 
-    lorentz_coeff = eltype(adv_r)(1.0 / Pm)
     @inbounds @simd for idx in eachindex(j_r)
         if idx <= length(B_r)
-            adv_r[idx] += lorentz_coeff * (j_θ[idx] * B_φ[idx] - j_φ[idx] * B_θ[idx])
-            adv_θ[idx] += lorentz_coeff * (j_φ[idx] * B_r[idx] - j_r[idx] * B_φ[idx])
-            adv_φ[idx] += lorentz_coeff * (j_r[idx] * B_θ[idx] - j_θ[idx] * B_r[idx])
+            adv_r[idx] += (j_θ[idx] * B_φ[idx] - j_φ[idx] * B_θ[idx])
+            adv_θ[idx] += (j_φ[idx] * B_r[idx] - j_r[idx] * B_φ[idx])
+            adv_φ[idx] += (j_r[idx] * B_θ[idx] - j_θ[idx] * B_r[idx])
         end
     end
 
@@ -1761,8 +1746,14 @@ function apply_induction_nonlinear!(
         magnetic_fields,
         velocity_fields
 )
+    compute_velocity_cross_magnetic!(magnetic_fields, velocity_fields)
+    return compute_curl_of_induction!(magnetic_fields)
+end
+
+compute_velocity_cross_magnetic!(magnetic_fields, velocity_fields) =
     solver_compute_velocity_cross_magnetic!(magnetic_fields, velocity_fields)
-    # geometry-blind: the ball grid has no r=0 node (off-center grid)
+
+function compute_curl_of_induction!(magnetic_fields)
     # Stage-4 solenoidal convention. E = u×B is NOT solenoidal; the curl's
     # stored potentials follow from the verified projection identities:
     #   P_{∇×E} = −r·T_E              (T_E = raw toroidal sphtor scalar)

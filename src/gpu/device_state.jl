@@ -199,6 +199,7 @@ function _build_cb3_stage_pack(st, nl::Int, nr::Int, bw::Int, ::Type{T}) where {
             st.parameters.Ek,
             st.parameters.timestep;
             velocity_bc_code = _velocity_bc_code(st.parameters.velocity_bcs),
+            mass_coeff = velocity_mass(st.parameters),
             theta = beta,
             T = T,
         )
@@ -450,14 +451,14 @@ function build_gpu_solver_state(st)
 
     return (;
         config = cfg, lmax = cfg.lmax, bw = bw, linear_weight = linw,
-        nlops_vel = (; d1, d2, lfac, rinv, rinv2, rscale, r = r_vec, r2, sinθ, cosθ, E = T(p.Ek)),
+        nlops_vel = (; d1, d2, lfac, rinv, rinv2, rscale, r = r_vec, r2, sinθ, cosθ, E = T(p.Ek), mass_coeff = T(velocity_mass(p))),
         nlops_mag = (; d1, d2, lfac, rinv, rinv2, rscale, r = r_vec, r2),
         influence = influence, wsplit = wsplit,
         d1 = d1, mvals = mvals, rinv = rinv, r_vec = r_vec,
         thermal_factor = T((p.Pm / p.Pr) * p.Ra),
         comp_factor = T((p.Pm / p.Sc) * p.RaC),
-        lorentz_coeff = T(1.0 / p.Pm),
-        inv_dt_vel = T(p.Ek / p.timestep),
+        lorentz_coeff = one(T),
+        inv_dt_vel = T(velocity_mass(p) / p.timestep),
         inv_dt_mag = T(1.0 / p.timestep),
         # Scalar mass coefficient is 1 (not Pm/Pr or Pm/Sc): the CPU scalar implicit
         # matrices fold the diffusivity into L and use a 1/dt mass term (scalar_bc.jl,

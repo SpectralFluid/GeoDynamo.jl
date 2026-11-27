@@ -1,13 +1,10 @@
 # =============================================================================
 # GPU Phase 1 — scalar (T/C) spectral<->physical transform, per radial level.
-# The transform itself is reused from SHTnsKit: the AbstractMatrix methods below
-# call the always-available serial CPU transform; the CUDA extension adds CuArray
-# methods that call SHTnsKit's gpu_synthesis/gpu_analysis. Both consume/produce a
-# DENSE (lmax+1, mmax+1) coefficient matrix and an (nlat, nlon) spatial matrix.
+# SHTnsKit dispatches on the array storage and keeps results on the same device.
+# Each level has a dense (lmax+1, mmax+1) coefficient matrix and an
+# (nlat, nlon) spatial matrix.
 # =============================================================================
 
-# CPU path (always available; no CUDA needed). `cfg_sht` is a SHTnsKit.SHTConfig.
-# (SHTnsKit is `using`d by the parent GeoDynamo module; we reference it qualified.)
 _scalar_synth(cfg_sht, alm::AbstractMatrix) = SHTnsKit.synthesis(cfg_sht, alm; real_output = true)
 _scalar_anal(cfg_sht, f::AbstractMatrix)    = SHTnsKit.analysis(cfg_sht, f)
 

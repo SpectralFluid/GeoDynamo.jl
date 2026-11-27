@@ -75,7 +75,7 @@ config = with_output_precision(config, Float32)
 | `include_diagnostics` | Bool | `true` | Include diagnostic scalars |
 | `output_precision` | DataType | `Float64` | Precision for field data |
 | `spectral_lmax_output` | Int | `-1` | Max ℓ to output (-1 = all) |
-| `overwrite_files` | Bool | `true` | Overwrite existing files |
+| `overwrite_files` | Bool | `true` | Allow overwriting existing files. A filename collision raises an error when set to `false`. |
 | `output_interval` | Float64 | `0.1` | Time between snapshots |
 | `restart_interval` | Float64 | `1.0` | Time between restarts |
 | `max_output_time` | Float64 | `Inf` | Stop output after this time |
@@ -279,10 +279,9 @@ Restart files are automatically written at `restart_interval` using parallel I/O
 write_restart!(fields, tracker, metadata, config, pencils)
 ```
 
-Restart files include:
-- All field data (same as history files)
-- Tracker state (`last_output_time`, `output_count`, etc.)
-- `grid_file_written` flag for consistency
+Solver checkpoints store the active fields, the previous nonlinear terms, the radial heat and composition sources, and the simulation clock. Conducting-core runs also store both magnetic potentials on the separate `r_inner` grid. Checkpoints use Float64 and include the output counters and grid-file flag. A standalone `CheckpointWriter` creates its output directory on first use.
+
+Older checkpoints load with the sources configured on the model. The solver initializes the multistep history on the next step. For older conducting-core checkpoints, the reader emits a warning and initializes the missing interior potentials to zero.
 
 ### Reading Restarts
 
@@ -305,7 +304,6 @@ step = metadata["current_step"]
 !!! tip "Restart Tips"
     - Set `restart_interval` longer than `output_interval` unless frequent checkpointing is needed
     - All ranks open the restart file collectively; each reads only its local pencil slice
-    - To change precision: load restart, apply `with_output_precision`, then continue
 
 ---
 

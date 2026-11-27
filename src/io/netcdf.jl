@@ -97,6 +97,37 @@ end
 # Parallel NetCDF File Creation
 # ================================================================================
 
+# NCDatasets' "c" mode always clobbers. Request exclusive creation in the
+# NetCDF open itself so two simultaneous writers cannot both claim a filename.
+function _create_output_dataset(path, overwrite, comm = nothing)
+    if overwrite
+        return comm === nothing ? NCDataset(path, "c") : NCDataset(comm, path, "c")
+    end
+    flags = NCDatasets.NC_NETCDF4 | NCDatasets.NC_NOCLOBBER
+    ncid = if comm === nothing
+        NCDatasets.nc_create(path, flags)
+    else
+        ext = Base.get_extension(NCDatasets, :NCDatasetsMPIExt)
+        ext.nc_create_par(path, flags, comm, MPI.INFO_NULL)
+    end
+    return NCDataset(ncid, true, fill(true))
+end
+
+# Propagate rank-zero filesystem failures before peers enter the next collective.
+function _on_output_root(f, comm)
+    failure = nothing
+    if MPI.Comm_rank(comm) == 0
+        try
+            f()
+        catch err
+            failure = sprint(showerror, err)
+        end
+    end
+    failure = MPI.bcast(failure, comm; root = 0)
+    isnothing(failure) || error(failure)
+    return nothing
+end
+
 """
     create_parallel_netcdf(filename, config, field_info, metadata, comm)
 
@@ -106,15 +137,8 @@ Defines global dimensions and variables based on field_info.
 function create_parallel_netcdf(filename::String, config::OutputConfig,
         field_info::FieldInfo, metadata::Dict{String, Any}, comm;
         geometry::Symbol = :shell)
-    rank = MPI.Comm_rank(comm)
     nprocs = MPI.Comm_size(comm)
-
-    if config.overwrite_files && isfile(filename) && rank == 0
-        rm(filename)
-    end
-    MPI.Barrier(comm)
-
-    ds = NCDataset(comm, filename, "c"; info = MPI.Info())
+    ds = _create_output_dataset(filename, config.overwrite_files, comm)
 
     # Global attributes
     ds.attrib["title"] = "GeoDynamo Simulation Output"
@@ -179,6 +203,14 @@ function setup_dimensions!(ds, field_info::FieldInfo, config::OutputConfig)
     end
 end
 
+const OUTPUT_SPECTRA = ("velocity_toroidal", "velocity_poloidal", "magnetic_toroidal",
+    "magnetic_poloidal", "temperature_spectral", "composition_spectral")
+const INNER_CORE_SPECTRA = ("magnetic_toroidal_ic", "magnetic_poloidal_ic")
+const RESTART_SPECTRA = (OUTPUT_SPECTRA..., INNER_CORE_SPECTRA...,
+    "temperature_prev_nonlinear", "composition_prev_nonlinear",
+    "velocity_prev_nl_toroidal", "velocity_prev_nl_poloidal",
+    "magnetic_prev_nl_toroidal", "magnetic_prev_nl_poloidal")
+
 @inline should_define_physical_field_variables(config::OutputConfig) = config.output_space ==
                                                                        MIXED_FIELDS ||
                                                                        config.output_space ==
@@ -198,7 +230,7 @@ The writer defines field variables according to `config.output_space`: physical
 scalar fields, spectral coefficient fields, or the mixed layout used by default.
 """
 function setup_variables!(ds, field_info::FieldInfo, config::OutputConfig,
-        available_fields::Vector{String})
+        available_fields::Vector{String}; spectral_components = OUTPUT_SPECTRA)
     T = config.output_precision
 
     # Time and step variables
@@ -222,8 +254,8 @@ function setup_variables!(ds, field_info::FieldInfo, config::OutputConfig,
                 T,
                 ("theta",);
                 attrib = Dict(
-                    "long_name" => "latitude", "units" => "radians",
-                    "description" => "Latitude (Gauss-Legendre nodes, -pi/2 to pi/2)"))
+                    "long_name" => "colatitude", "units" => "radians",
+                    "description" => "Colatitude from the north pole (Gauss-Legendre nodes, radians)"))
         end
         if field_info.nlon > 0
             defVar(ds, "phi", T, ("phi",);
@@ -271,21 +303,20 @@ function setup_variables!(ds, field_info::FieldInfo, config::OutputConfig,
     # Spectral field variables (spectral_mode, r)
     if should_define_spectral_field_variables(config) && field_info.nlm > 0 &&
        field_info.nr > 0
-        for component in ["velocity_toroidal", "velocity_poloidal",
-            "magnetic_toroidal", "magnetic_poloidal",
-            "temperature_spectral", "composition_spectral"]
+        for component in spectral_components
             if component in available_fields
+                radial_dim = component in INNER_CORE_SPECTRA ? "r_inner" : "r"
                 defVar(ds,
                     "$(component)_real",
                     T,
-                    ("spectral_mode", "r");
+                    ("spectral_mode", radial_dim);
                     attrib = Dict(
                         "long_name" => "$(component)_real_coefficients",
                         "representation" => "spectral_space"))
                 defVar(ds,
                     "$(component)_imag",
                     T,
-                    ("spectral_mode", "r");
+                    ("spectral_mode", radial_dim);
                     attrib = Dict(
                         "long_name" => "$(component)_imaginary_coefficients",
                         "representation" => "spectral_space"))
@@ -427,25 +458,21 @@ function pack_local_spectral_coefficients(real_data::AbstractArray,
 
         config = field_info.config::SHTnsKitConfig
         lm_map = local_spectral_lm_map(config)
-        mode_indices, r_range = local_spectral_io_ranges(field_info)
-        packed_real = zeros(eltype(real_data), length(mode_indices), length(r_range))
-        packed_imag = zeros(eltype(imag_data), length(mode_indices), length(r_range))
-        (isempty(mode_indices) || isempty(r_range)) && return packed_real, packed_imag
+        mode_indices = local_spectral_mode_indices(config)
+        nr = size(real_data, 3)
+        packed_real = zeros(eltype(real_data), length(mode_indices), nr)
+        packed_imag = zeros(eltype(imag_data), length(mode_indices), nr)
+        isempty(mode_indices) && return packed_real, packed_imag
         mode_rows = _mode_row_lookup(mode_indices, config.nlm)
-        r_first = first(r_range)
 
         for slot in CartesianIndices(lm_map)
             global_lm = lm_map[slot]
             global_lm == 0 && continue
             row = mode_rows[global_lm]
             (1 <= row <= size(packed_real, 1)) || continue
-            for global_r in r_range
-                col = global_r - r_first + 1
-                local_r = col
-                if local_r <= size(real_data, 3) && local_r <= size(imag_data, 3)
-                    packed_real[row, col] = local_spectral_value(real_data, slot, local_r)
-                    packed_imag[row, col] = local_spectral_value(imag_data, slot, local_r)
-                end
+            for k in 1:nr
+                packed_real[row, k] = local_spectral_value(real_data, slot, k)
+                packed_imag[row, k] = local_spectral_value(imag_data, slot, k)
             end
         end
 
@@ -468,8 +495,8 @@ function unpack_local_spectral_coefficients(real_data::AbstractMatrix,
         config::SHTnsKitConfig)
     spec_pencil = config.pencils.spec
     local_shape = size_local(spec_pencil)
-    unpacked_real = zeros(eltype(real_data), local_shape[1], local_shape[2], local_shape[3])
-    unpacked_imag = zeros(eltype(imag_data), local_shape[1], local_shape[2], local_shape[3])
+    unpacked_real = zeros(eltype(real_data), local_shape[1], local_shape[2], size(real_data, 2))
+    unpacked_imag = zeros(eltype(imag_data), local_shape[1], local_shape[2], size(real_data, 2))
     lm_map = local_spectral_lm_map(config)
     mode_indices = local_spectral_mode_indices(config)
     isempty(mode_indices) && return unpacked_real, unpacked_imag
@@ -498,7 +525,7 @@ Write field data using parallel offset writes. Each rank writes its local pencil
 slice at the correct global position.
 """
 function write_field_data!(ds, fields::Dict{String, Any}, config::OutputConfig,
-        field_info::FieldInfo)
+        field_info::FieldInfo; spectral_components = OUTPUT_SPECTRA)
     T = config.output_precision
     pencils = field_info.has_pencils ? field_info.pencils : nothing
 
@@ -531,9 +558,7 @@ function write_field_data!(ds, fields::Dict{String, Any}, config::OutputConfig,
     end
 
     # Spectral fields: spec-pencil (lm and r distributed)
-    for component in ["velocity_toroidal", "velocity_poloidal",
-        "magnetic_toroidal", "magnetic_poloidal",
-        "temperature_spectral", "composition_spectral"]
+    for component in spectral_components
         if haskey(fields, component)
             field_data = fields[component]
             if haskey(field_data, "real") && haskey(field_data, "imag")
@@ -551,6 +576,9 @@ function write_field_data!(ds, fields::Dict{String, Any}, config::OutputConfig,
 
                     if pencils !== nothing
                         mode_indices, r_range = local_spectral_io_ranges(field_info)
+                        if component in INNER_CORE_SPECTRA
+                            r_range = axes(real_out, 2)  # spectral pencils own all inner radii
+                        end
                         write_local_spectral_coefficients!(ds[real_name], mode_indices, r_range, real_out)
                         write_local_spectral_coefficients!(ds[imag_name], mode_indices, r_range, imag_out)
                     else
@@ -626,13 +654,9 @@ function write_grid_file!(config::OutputConfig, field_info::FieldInfo,
     grid_filename = joinpath(config.output_dir,
         "$(config.filename_prefix)_$(geom)_grid.nc")
 
-    if config.overwrite_files && isfile(grid_filename)
-        rm(grid_filename)
-    end
-
     T = config.output_precision
-
-    NCDataset(grid_filename, "c") do ds
+    ds = _create_output_dataset(grid_filename, config.overwrite_files)
+    try
         ds.attrib["title"] = "GeoDynamo Simulation Grid Information"
         ds.attrib["description"] = "Grid coordinates and geometry information"
         ds.attrib["source"] = "GeoDynamo simulation code"
@@ -670,8 +694,8 @@ function write_grid_file!(config::OutputConfig, field_info::FieldInfo,
                 T,
                 ("theta",);
                 attrib = Dict(
-                    "long_name" => "latitude", "units" => "radians",
-                    "description" => "Latitude from equator (Gauss-Legendre nodes, -pi/2 to pi/2)"))
+                    "long_name" => "colatitude", "units" => "radians",
+                    "description" => "Colatitude from the north pole (Gauss-Legendre nodes, radians)"))
         end
 
         if field_info.nlon > 0
@@ -730,6 +754,8 @@ function write_grid_file!(config::OutputConfig, field_info::FieldInfo,
            haskey(ds, "gauss_weights")
             ds["gauss_weights"][:] = T.(shtns_config.gauss_weights)
         end
+    finally
+        close(ds)
     end
 
     println("Rank 0: Successfully wrote grid file: $grid_filename")

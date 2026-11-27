@@ -72,6 +72,8 @@ import KernelAbstractions
             include_composition = false)
         backend = GeoDynamo.create_solver_backend(sentinel, params)
         @test backend.architecture === sentinel
+        @test GeoDynamo.transform_arch(backend.shtns_config) === sentinel
+        @test occursin("sentinel_backend", repr(MIME"text/plain"(), backend))
         # initialize_solver_state must accept the `arch` passthrough that the
         # model build relies on (regression guard for the kwarg itself).
         @test hasmethod(GeoDynamo.initialize_solver_state, Tuple{Type{Float64}},

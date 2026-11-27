@@ -13,7 +13,7 @@ function build_small_erk2_state()
     params = GeoDynamo.SolverParameters(
         geometry = :shell, lmax = 6, mmax = 6, nlat = 14, nlon = 28, nr = 8, nr_inner = 4,
         radial_bandwidth = 3, radius_ratio = 0.35,
-        Ek = 1e-3, Ra = 1e5, Pm = 1.0, Pr = 1.0, timestep = 1e-4,
+        Ek = 1e-3, Ra = 1e5, Pm = 2.0, Pr = 1.0, timestep = 1e-4,
         include_magnetic = true, include_composition = true,
         timestepper = GeoDynamo.ExponentialRungeKutta2(),
         temperature_bcs = GeoDynamo.BoundaryConditions(
@@ -76,7 +76,7 @@ end
         params = GeoDynamo.SolverParameters(
             geometry = :shell, lmax = 6, mmax = 6, nlat = 14, nlon = 28, nr = 8, nr_inner = 4,
             radial_bandwidth = 3, radius_ratio = 0.35,
-            Ek = 1e-3, Ra = 1e5, Pm = 1.0, Pr = 1.0, timestep = 1e-4,
+            Ek = 1e-3, Ra = 1e5, Pm = 2.0, Pr = 1.0, timestep = 1e-4,
             include_magnetic = false, include_composition = false,
             timestepper = GeoDynamo.ExponentialRungeKutta2(),
             temperature_bcs = GeoDynamo.BoundaryConditions(

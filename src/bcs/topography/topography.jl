@@ -25,7 +25,7 @@
 module topography
 
 using LinearAlgebra
-using SHTnsKit
+import SHTnsKit
 using MPI
 using NCDatasets
 

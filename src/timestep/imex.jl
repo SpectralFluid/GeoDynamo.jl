@@ -14,6 +14,7 @@ function solver_build_rhs_cnab2!(
         dt::Float64,
         matrices::ImplicitMatrixSet{T};
         mass_coeff::Float64 = 1.0,
+        previous_dt::Float64 = dt,
         work::Union{SolverRadialWork{T}, Nothing} = nothing
 ) where {T}
     rhs_real = parent(rhs.data_real)
@@ -28,8 +29,7 @@ function solver_build_rhs_cnab2!(
     r_range = local_range(uₙ.pencil, 3)
 
     inv_dt = T(mass_coeff / dt)
-    three_halves = T(1.5)
-    one_half = T(0.5)
+    current_weight, previous_weight = ab2_weights(T, dt, previous_dt)
     θ = T(matrices.theta)
     linear_weight = one(T) - θ
     add_linear = !iszero(linear_weight)
@@ -76,11 +76,11 @@ function solver_build_rhs_cnab2!(
             local_r <= size(rhs_real, 3) || continue
 
             rhs_value_real = inv_dt * local_spectral_value(u_real, slot, local_r) +
-                             three_halves * local_spectral_value(n_real, slot, local_r) -
-                             one_half * local_spectral_value(p_real, slot, local_r)
+                             current_weight * local_spectral_value(n_real, slot, local_r) -
+                             previous_weight * local_spectral_value(p_real, slot, local_r)
             rhs_value_imag = inv_dt * local_spectral_value(u_imag, slot, local_r) +
-                             three_halves * local_spectral_value(n_imag, slot, local_r) -
-                             one_half * local_spectral_value(p_imag, slot, local_r)
+                             current_weight * local_spectral_value(n_imag, slot, local_r) -
+                             previous_weight * local_spectral_value(p_imag, slot, local_r)
 
             if add_linear
                 rhs_value_real += linear_weight * linear_real[r_idx]

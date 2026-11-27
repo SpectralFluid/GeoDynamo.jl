@@ -313,7 +313,7 @@ end
 
 # Stage-4B poloidal momentum W-split operators (CNAB2 path). Per spherical-
 # harmonic degree l: D_pol = ∂_rr − l(l+1)/r² applies (w_op), the W-advance
-# system (Ek/dt)I − θ·Ek·D_pol with PDE rows at the endpoints (the endpoint
+# system (M/dt)I − θ·Ek·D_pol with PDE rows at the endpoints (the endpoint
 # freedom belongs to the influence corrections), the P-recovery D_pol·P = W,
 # and the cached no-slip influence responses:
 # g_i = A_W⁻¹e_i, h_i = A_P⁻¹R(g_i).
@@ -337,7 +337,7 @@ struct PoloidalSplitMatrices{T}
     theta::Float64
     mass_coeff::Float64
     # The timestep the W-advance system was FACTORIZED with: `w_factor` is the LU of
-    # (Ek/dt)I − θ·Ek·D_pol and the influence Green's functions inherit it, so a
+    # (M/dt)I − θ·Ek·D_pol and the influence Green's functions inherit it, so a
     # cached split is only valid for this dt. Without recording it, staleness after a
     # Δt change is undetectable and the poloidal update solves against an operator
     # for the old step (blow-up on an increase, silent over-damping on a decrease).
@@ -579,183 +579,121 @@ function sync_output_physical_scalars!(state::SolverState{
     return state
 end
 
-"""
-    extract_all_fields(state::SolverState)
+# The same mapping is used to save and restore each live spectral buffer.
+function _snapshot_spectra(state, include_restart)
+    f = state.fields
+    spectra = Dict("velocity_toroidal" => f.velocity.toroidal,
+        "velocity_poloidal" => f.velocity.poloidal,
+        "temperature_spectral" => f.temperature.spectral)
+    if f.magnetic !== nothing
+        spectra["magnetic_toroidal"] = f.magnetic.toroidal
+        spectra["magnetic_poloidal"] = f.magnetic.poloidal
+    end
+    if f.composition !== nothing
+        spectra["composition_spectral"] = f.composition.spectral
+    end
+    include_restart || return spectra
+    spectra["temperature_prev_nonlinear"] = f.temperature.prev_nonlinear
+    spectra["velocity_prev_nl_toroidal"] = f.velocity.prev_nl_toroidal
+    spectra["velocity_prev_nl_poloidal"] = f.velocity.prev_nl_poloidal
+    if f.magnetic !== nothing
+        spectra["magnetic_prev_nl_toroidal"] = f.magnetic.prev_nl_toroidal
+        spectra["magnetic_prev_nl_poloidal"] = f.magnetic.prev_nl_poloidal
+        if state.parameters.magnetic_inner_bc === :conducting_inner_core
+            spectra["magnetic_toroidal_ic"] = f.magnetic.toroidal_ic
+            spectra["magnetic_poloidal_ic"] = f.magnetic.poloidal_ic
+        end
+    end
+    if f.composition !== nothing
+        spectra["composition_prev_nonlinear"] = f.composition.prev_nonlinear
+    end
+    return spectra
+end
 
-Return a copy-based dictionary snapshot of the main solver fields.
-
-This is primarily used by restart/output tooling and tests that need a stable
-container representation independent of the in-memory field types.
 """
-function GeoDynamo.extract_all_fields(state::SolverState{
-        T, <:AbstractArchitecture}) where {T}
+    extract_all_fields(state::SolverState; include_restart=true)
+
+Copy active solver fields. A complete snapshot includes the nonlinear history,
+conducting-core potentials and radial sources needed for a restart.
+"""
+function GeoDynamo.extract_all_fields(state::SolverState; include_restart::Bool = true)
     sync_output_physical_scalars!(state)
-
     fields = Dict{String, Any}()
-
-    fields["velocity_toroidal"] = Dict(
-        "real" => copy(parent(state.fields.velocity.toroidal.data_real)),
-        "imag" => copy(parent(state.fields.velocity.toroidal.data_imag))
-    )
-
-    fields["velocity_poloidal"] = Dict(
-        "real" => copy(parent(state.fields.velocity.poloidal.data_real)),
-        "imag" => copy(parent(state.fields.velocity.poloidal.data_imag))
-    )
-
-    # Only emit magnetic fields when the run actually evolves them. When
-    # include_magnetic=false, state.fields.magnetic is nothing; the runtime
-    # still carries scratch buffers, but writing them would produce bogus
-    # magnetic_* output for a non-magnetic simulation.
-    magnetic = state.fields.magnetic
-    if magnetic !== nothing
-        fields["magnetic_toroidal"] = Dict(
-            "real" => copy(parent(magnetic.toroidal.data_real)),
-            "imag" => copy(parent(magnetic.toroidal.data_imag))
-        )
-        fields["magnetic_poloidal"] = Dict(
-            "real" => copy(parent(magnetic.poloidal.data_real)),
-            "imag" => copy(parent(magnetic.poloidal.data_imag))
-        )
+    for (name, field) in _snapshot_spectra(state, include_restart)
+        fields[name] = Dict("real" => copy(parent(field.data_real)),
+            "imag" => copy(parent(field.data_imag)))
     end
-
-    fields["temperature"] = copy(parent(state.fields.temperature.temperature.data))
-    fields["temperature_spectral"] = Dict(
-        "real" => copy(parent(state.fields.temperature.spectral.data_real)),
-        "imag" => copy(parent(state.fields.temperature.spectral.data_imag))
-    )
-
-    if state.fields.composition !== nothing
-        fields["composition"] = copy(parent(state.fields.composition.composition.data))
-        fields["composition_spectral"] = Dict(
-            "real" => copy(parent(state.fields.composition.spectral.data_real)),
-            "imag" => copy(parent(state.fields.composition.spectral.data_imag))
-        )
+    for name in (:temperature, :composition)
+        field = getproperty(state.fields, name)
+        field === nothing && continue
+        fields[string(name)] = copy(parent(getproperty(field, name).data))
+        if include_restart
+            fields["$(name)_sources"] = copy(field.internal_sources)
+        end
     end
-
+    if include_restart
+        fields["needs_ab2_bootstrap"] = state.runtime.timestep_state.needs_ab2_bootstrap
+        fields["last_timestep"] = state.runtime.timestep_state.previous_dt
+        if haskey(fields, "magnetic_toroidal_ic")
+            fields["r_inner"] = copy(state.backend.inner_core_domain.r[:, 4])
+        end
+    end
     return fields
 end
 
-function _copy_restart_array!(destination::AbstractArray, source, name::AbstractString)
-    size(destination) == size(source) || throw(DimensionMismatch(
-        "Restart field $name has size $(size(source)); expected $(size(destination)).",
-    ))
-    copyto!(destination, source)
-    return destination
+_history_fields(state::SolverState) = extract_all_fields(state; include_restart = false)
+
+function _restart_value(data, key)
+    return get(data, key) do
+        throw(ArgumentError("Checkpoint is missing $key, which this model requires"))
+    end
 end
 
-function _restore_restart_spectral_pair!(field, data, name::AbstractString)
-    haskey(data, "real") && haskey(data, "imag") || throw(ArgumentError(
-        "Restart spectral field $name must contain real and imag arrays.",
-    ))
-    _copy_restart_array!(parent(field.data_real), data["real"], "$(name)_real")
-    _copy_restart_array!(parent(field.data_imag), data["imag"], "$(name)_imag")
-    return field
-end
+function restore_fields_from_restart!(state::SolverState, restart_data::Dict{String, Any})
+    full_restart = haskey(restart_data, "needs_ab2_bootstrap")
+    bootstrap = Bool(get(restart_data, "needs_ab2_bootstrap", true))
 
-"""
-    _restart_required_keys(state) -> Vector{String}
-
-The restart keys a checkpoint MUST carry to fully restore `state`, derived from
-the field families the run actually has enabled (mirrors what
-`extract_all_fields` emits for the same state).
-"""
-function _restart_required_keys(state::SolverState)
-    required = String[
-        "velocity_toroidal", "velocity_poloidal",
-        "temperature", "temperature_spectral",
-    ]
-    if state.fields.magnetic !== nothing
-        push!(required, "magnetic_toroidal", "magnetic_poloidal")
+    # Validate the entire snapshot before overwriting any live fields.
+    copies = Tuple{AbstractArray, AbstractArray}[]
+    function stage!(dest, src, name)
+        size(dest) == size(src) || throw(DimensionMismatch(
+            "Restart field $name has size $(size(src)), expected $(size(dest))"))
+        values = eltype(src) === eltype(dest) ? src : eltype(dest).(src)
+        push!(copies, (dest, values))
     end
-    if state.fields.composition !== nothing
-        push!(required, "composition", "composition_spectral")
-    end
-    return required
-end
-
-function restore_fields_from_restart!(
-        state::SolverState{T, <:AbstractArchitecture},
-        restart_data::Dict{String, Any}
-) where {T}
-    # Every restore below is haskey-guarded, which makes "absent" and "restored"
-    # indistinguishable — and `Simulation` applies the restart clock
-    # unconditionally. A checkpoint written by a non-magnetic run would restart a
-    # magnetic run with velocity/temperature at t=5 and the magnetic field still
-    # at its t=0 seed, reporting success. `_copy_restart_array!` already validates
-    # SIZE; this validates PRESENCE, so a truncated or mismatched checkpoint fails
-    # loud instead of producing a physically inconsistent state.
-    missing_keys = filter(k -> !haskey(restart_data, k), _restart_required_keys(state))
-    isempty(missing_keys) || throw(ArgumentError(
-        "restore_fields_from_restart!: checkpoint is missing field(s) " *
-        join(missing_keys, ", ") * " that this run has enabled. A partial " *
-        "restore would advance the clock while leaving those fields at their " *
-        "pre-restart values. Restart from a checkpoint written by a run with " *
-        "the same enabled fields, or disable the missing field families."))
-
-    if haskey(restart_data, "velocity_toroidal")
-        _restore_restart_spectral_pair!(
-            state.fields.velocity.toroidal,
-            restart_data["velocity_toroidal"],
-            "velocity_toroidal"
-        )
-    end
-    if haskey(restart_data, "velocity_poloidal")
-        _restore_restart_spectral_pair!(
-            state.fields.velocity.poloidal,
-            restart_data["velocity_poloidal"],
-            "velocity_poloidal"
-        )
-    end
-
-    magnetic = state.fields.magnetic === nothing ? state.runtime.magnetic :
-               state.fields.magnetic
-    if haskey(restart_data, "magnetic_toroidal")
-        _restore_restart_spectral_pair!(
-            magnetic.toroidal,
-            restart_data["magnetic_toroidal"],
-            "magnetic_toroidal"
-        )
-    end
-    if haskey(restart_data, "magnetic_poloidal")
-        _restore_restart_spectral_pair!(
-            magnetic.poloidal,
-            restart_data["magnetic_poloidal"],
-            "magnetic_poloidal"
-        )
-    end
-
-    if haskey(restart_data, "temperature")
-        _copy_restart_array!(
-            parent(state.fields.temperature.temperature.data),
-            restart_data["temperature"],
-            "temperature"
-        )
-    end
-    if haskey(restart_data, "temperature_spectral")
-        _restore_restart_spectral_pair!(
-            state.fields.temperature.spectral,
-            restart_data["temperature_spectral"],
-            "temperature_spectral"
-        )
-    end
-
-    if state.fields.composition !== nothing
-        if haskey(restart_data, "composition")
-            _copy_restart_array!(
-                parent(state.fields.composition.composition.data),
-                restart_data["composition"],
-                "composition"
-            )
-        end
-        if haskey(restart_data, "composition_spectral")
-            _restore_restart_spectral_pair!(
-                state.fields.composition.spectral,
-                restart_data["composition_spectral"],
-                "composition_spectral"
-            )
+    for (name, field) in _snapshot_spectra(state, full_restart)
+        pair = _restart_value(restart_data, name)
+        for (part, dest) in (("real", field.data_real), ("imag", field.data_imag))
+            stage!(parent(dest), _restart_value(pair, part), "$(name)_$part")
         end
     end
+    for (name, source) in ((:temperature, state.parameters.internal_heating),
+                           (:composition, state.parameters.compositional_source))
+        field = getproperty(state.fields, name)
+        field === nothing && continue
+        stage!(parent(getproperty(field, name).data), _restart_value(restart_data, string(name)), name)
+        key = "$(name)_sources"
+        profile = full_restart ? _restart_value(restart_data, key) :
+                  _resolve_source(source, state.backend.outer_core_domain, 0)
+        stage!(field.internal_sources, profile, key)
+    end
+    for (dest, src) in copies
+        copyto!(dest, src)
+    end
+    magnetic = state.fields.magnetic
+    if magnetic !== nothing && state.parameters.magnetic_inner_bc === :conducting_inner_core
+        fill!(magnetic.toroidal.bc_type_inner, Int(CONTINUITY_MAG))
+        fill!(magnetic.poloidal.bc_type_inner, Int(CONTINUITY_MAG))
+        if !full_restart
+            for field in (magnetic.toroidal_ic, magnetic.poloidal_ic)
+                fill!(parent(field.data_real), 0)
+                fill!(parent(field.data_imag), 0)
+            end
+            state.backend.rank == 0 && @warn "Legacy checkpoint lacks conducting inner-core fields. Restarting the inner core from zero."
+        end
+    end
+    state.runtime.timestep_state.previous_dt = get(restart_data, "last_timestep", 0.0)
+    state.runtime.timestep_state.needs_ab2_bootstrap = bootstrap
 
     _synchronize_solver_views!(state)
     state.is_initialized = true
@@ -770,6 +708,7 @@ restart-style tooling.
 """
 function GeoDynamo.create_enhanced_metadata(state::SolverState, time, step)
     Dict(
+        "radial_bandwidth" => state.parameters.radial_bandwidth,
         "current_time" => time,
         "current_step" => step,
         "geometry" => state.parameters.geometry

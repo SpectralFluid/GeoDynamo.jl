@@ -1,171 +1,163 @@
-# =============================================================================
-# Christensen et al. (2001) numerical dynamo benchmark — Case 1
-#   "A numerical dynamo benchmark", Phys. Earth Planet. Inter. 128 (2001) 25–34.
-#
-# STATUS: SCAFFOLD / WORK IN PROGRESS — NOT a validated, passing benchmark.
-#   This file captures the full authoritative Case-1 specification + reference
-#   values and provides a runnable harness, but three things must be resolved
-#   before it constitutes a real validation:
-#     (1) the GeoDynamo↔Christensen nondimensionalization mapping (esp. Ra and
-#         the energy normalization — see "Convention mapping" below);
-#     (2) the prescribed magnetic initial condition, whose construction goes
-#         through the vector synthesis/analysis path currently affected by the
-#         poloidal-reconstruction issue (see memory
-#         proj_geodynamo_poloidal_synthesis_nonsolenoidal);
-#     (3) an hours-long run to the drifting quasi-steady state (~15 viscous
-#         diffusion times).
-#   It is expected to EXPOSE the poloidal-reconstruction discrepancy rather than
-#   pass, until that is fixed. Treat the comparison output as diagnostic.
-#
-# -----------------------------------------------------------------------------
-# Benchmark specification (verbatim from the paper)
-# -----------------------------------------------------------------------------
-# Geometry: spherical shell, radius ratio r_i/r_o = 0.35. Length scale D=r_o-r_i,
-#   so r_i = 7/13 ≈ 0.538462, r_o = 20/13 ≈ 1.538462 (matches GeoDynamo's domain).
-# Scales: time D²/ν (VISCOUS), velocity ν/D, temperature ΔT, B by (ρμηΩ)^{1/2},
-#   pressure ρνΩ. Boussinesq; gravity ∝ r.
-#
-# Equations (viscous-time nondimensionalization):
-#   E(∂u/∂t + u·∇u − ∇²u) + 2 ẑ×u + ∇P = Ra (r/r_o) T + (1/Pm)(∇×B)×B   (1)
-#   ∂B/∂t = ∇×(u×B) + (1/Pm)∇²B                                          (2)
-#   ∂T/∂t + u·∇T = (1/Pr)∇²T                                             (3)
-#   ∇·u = 0,  ∇·B = 0                                                    (4)
-#
-# Parameters:  E = ν/(ΩD²),  Ra = α g_o ΔT D /(ν Ω),  Pr = ν/κ,  Pm = ν/η.
-#   CASE 1:  E = 1e-3,  Ra = 100,  Pr = 1,  Pm = 5.
-# Boundary conditions: no-slip; fixed temperature (T=0 outer, T=ΔT=1 inner);
-#   insulating magnetic at both boundaries; inner core insulating, co-rotating.
-#
-# Initial conditions (the solution is steady in a drifting frame; IC chosen for
-# reproducibility). Initial velocity = 0. Initial temperature (A=0.1, x=2r−r_i−r_o):
-#   T = r_o r_i / r − r_i
-#       + (210 A / √(17920π)) (1 − 3x² + 3x⁴ − x⁶) sin⁴θ cos 4φ              (9)
-# Case-1 initial magnetic field (r_i ≤ r ≤ r_o):
-#   B_r = (5/8)(8 r_o − 6 r − 2 r_i⁴/r³) cosθ                               (10)
-#   B_θ = (5/8)(9 r − 8 r_o − r_i⁴/r³) sinθ                                 (11)
-#   B_φ = 5 sin(π (r − r_i)) sin 2θ                                         (12)
-#   (dipolar poloidal from a φ-current uniform in r + an l=2 toroidal field;
-#    max|B_r|=max|B_φ|=5.)
-#
-# Diagnostics:
-#   E_kin = (1/2V_s) ∫ u² dV                                               (17)
-#   E_mag = (1/(2 V_s E Pm)) ∫ B² dV                                       (18)
-#   Local point: mid-depth r=(r_i+r_o)/2, equator θ=π/2, φ where u_r=0 and
-#     ∂u_r/∂φ>0. Report T, u_φ, B_θ. Plus drift frequency ω.
-#
-# Reference values (converged CWG, Table 2):
-#   E_kin = 30.773 ,  E_mag = 626.41 ,  T = 0.37337 ,
-#   u_φ = −7.625 ,  B_θ = −4.928 ,  ω = −3.1016
-#
-# -----------------------------------------------------------------------------
-# Convention mapping  (GeoDynamo ⟶ Christensen)  — VERIFY before trusting output
-# -----------------------------------------------------------------------------
-#   • Ekman: GeoDynamo defines E = ν/(2ΩD²) (Coriolis term ẑ×u, factor 2 absorbed),
-#     Christensen E = ν/(ΩD²) (Coriolis 2ẑ×u). Same physics ⇒  E_geo = E_chr/2.
-#         CASE 1 ⇒  E_geo = 5e-4.
-#   • Time scale: GeoDynamo nondimensionalizes by the MAGNETIC diffusion time
-#     (∂_t carries E/Pm), Christensen by the VISCOUS time. Buoyancy enters
-#     GeoDynamo as (Pm/Pr)·Ra·T·r (radial gravity, no 1/r_o) vs Christensen
-#     Ra·(r/r_o)·T. The physical modified-Ra should be identical, but the input
-#     `Ra` value GeoDynamo expects may differ by 1/r_o and/or a Pm time-scale
-#     factor.  >>> OPEN: derive Ra_geo from src/physics/velocity/field.jl buoyancy
-#         and the magnetic-time momentum equation; do NOT assume Ra_geo=100. <<<
-#   • Energy normalization: GeoDynamo's diagnostics use `vector_energy`/`field_energy`
-#     (sum/integral of squares, see src/diagnostics/solver.jl) which is NOT the
-#     benchmark's (1/2V_s)∫u² (E_kin) nor (1/(2 V_s E Pm))∫B² (E_mag). Convert
-#     before comparing (need V_s = (4π/3)(r_o³−r_i³), and the E·Pm factor for B).
-
+# Christensen et al. (2001), Case 1, equations (9)–(12), (17)–(18) and Table 2.
+# https://www.ipgp.fr/~aubert/benchmark.pdf
+# Run with julia --project=. scripts/christensen_benchmark_case1.jl smoke|full
 using GeoDynamo
-const G = GeoDynamo
+using FFTW: rfft
+using MPI
 
-# ---- Benchmark constants -----------------------------------------------------
+const G = GeoDynamo
 const R_I = 7 / 13
 const R_O = 20 / 13
-const V_S = (4π / 3) * (R_O^3 - R_I^3)               # fluid-shell volume
-const REF = (Ekin = 30.773, Emag = 626.41, T = 0.37337, uφ = -7.625, Bθ = -4.928, ω = -3.1016)
+const V_S = (4π / 3) * (R_O^3 - R_I^3)
+const E_CASE1 = 1e-3
+const PM_CASE1 = 5.0
+# Standard insulating solution as tabulated by Matsui et al. (2016), Table C2,
+# with the uncertainties from Christensen et al. (2001), Table 4.
+# https://doi.org/10.1002/2015GC006159
+const REF = (Ekin=30.773, Emag=626.41, T=0.37338, uφ=-7.6250, Bθ=-4.9289, ω=-3.1017)
+const TOL = (Ekin=0.020, Emag=0.40, T=0.00040, uφ=0.0060, Bθ=0.0060, ω=0.0040)
 
-# ---- Case-1 parameters in GeoDynamo conventions ------------------------------
-# resolution: `:smoke` = tiny grid / few steps (executes in seconds, checks the
-# harness runs and produces finite diagnostics); `:full` = benchmark resolution
-# and a long run to quasi-steady (~15 viscous times) — hours of compute.
-function case1_parameters(; mode::Symbol = :smoke)
-    nr, lmax = mode === :full ? (48, 48) : (16, 8)
-    return G.SolverParameters(
-        geometry      = :shell,
-        radius_ratio  = 0.35,
-        nr            = nr,
-        lmax          = lmax,  mmax = lmax,
-        nlat          = max(lmax + 2, 12),
-        nlon          = max(2lmax + 1, 24),
-        Ek            = 5e-4,            # = E_chr/2  (Christensen E=1e-3)
-        Ra            = 100.0,           # OPEN: verify GeoDynamo's Ra convention (see header)
-        Pr            = 1.0,
-        Pm            = 5.0,
-        include_magnetic_field = true,
-        include_composition    = false,
-        velocity_bcs    = G.BoundaryConditions(inner = G.NoSlip(),  outer = G.NoSlip()),
-        temperature_bcs = G.BoundaryConditions(inner = G.FixedTemperature(1.0),
-                                               outer = G.FixedTemperature(0.0)),
-        # magnetic BCs: insulating/insulating (Case 1) — set via the magnetic BC API.
-        timestepper   = G.CNAB2(),
-    )
+function case1_parameters(; mode::Symbol=:smoke, nr=mode === :full ? 65 : 17,
+        lmax=mode === :full ? 64 : 8, dt=mode === :full ? 1e-5 : 2e-5)
+    mode in (:smoke, :full) || throw(ArgumentError("mode must be :smoke or :full"))
+    nr >= 9 && isodd(nr) || throw(ArgumentError("use an odd nr ≥ 9 to sample mid-depth"))
+    lmax >= 4 || throw(ArgumentError("the initial perturbation requires lmax ≥ 4"))
+    isfinite(dt) && dt > 0 || throw(ArgumentError("dt must be positive and finite"))
+    # With viscous units in the paper, t_paper=Pm*t, u_paper=u/Pm and B_paper=√2*B.
+    # Dividing their momentum equation by 2 and changing units gives the factors
+    # below. The solver uses g ∝ r and the paper uses g ∝ r/r_o.
+    min_nlat = (3lmax)÷2 + 1
+    nlat = isodd(min_nlat) ? min_nlat : min_nlat+1  # include the equator
+    return G.SolverParameters(geometry=:shell, radius_ratio=R_I/R_O,
+        nr=nr, nr_inner=max(2, nr÷4), lmax=lmax, mmax=lmax,
+        nlat=nlat, nlon=nextprod((2,3,5), 3lmax+1), Ek=E_CASE1/2, Ra=100/(2R_O),
+        Pr=1.0, Pm=PM_CASE1, include_magnetic=true, include_composition=false,
+        magnetic_inner_bc=:insulating, timestep=dt, timestepper=G.CNAB2(),
+        velocity_bcs=G.BoundaryConditions(inner=G.NoSlip(), outer=G.NoSlip()),
+        temperature_bcs=G.BoundaryConditions(inner=G.FixedTemperature(1.0),
+            outer=G.FixedTemperature(0.0)))
 end
 
-# Christensen Case 0: non-magnetic rotating convection (same E, Ra=100, Pr=1; no
-# field). NOT blocked by the magnetic IC, so it is the tractable FIRST validation
-# — and it still exercises the velocity poloidal reconstruction, so it is the
-# right evolution-level check for the reconstruction fix. Converged ref (Table 1):
-const REF_CASE0 = (Ekin = 58.348, T = 0.42812, uφ = -10.157, ω = 0.18241)
-
-function case0_parameters(; mode::Symbol = :smoke)
-    nr, lmax = mode === :full ? (48, 48) : (16, 8)
-    return G.SolverParameters(
-        geometry = :shell, radius_ratio = 0.35,
-        nr = nr, lmax = lmax, mmax = lmax,
-        nlat = max(lmax + 2, 12), nlon = max(2lmax + 1, 24),
-        Ek = 5e-4, Ra = 100.0, Pr = 1.0,          # same OPEN Ra-mapping caveat as Case 1
-        include_magnetic_field = false, include_composition = false,
-        velocity_bcs    = G.BoundaryConditions(inner = G.NoSlip(), outer = G.NoSlip()),
-        temperature_bcs = G.BoundaryConditions(inner = G.FixedTemperature(1.0),
-                                               outer = G.FixedTemperature(0.0)),
-        timestepper = G.CNAB2(),
-    )
+# Companion nonmagnetic case uses the same buoyancy and rotation in viscous units.
+const REF_CASE0 = (Ekin=58.348, T=0.42812, uφ=-10.157, ω=0.18241)
+function case0_parameters(; kwargs...)
+    p = case1_parameters(; kwargs...)
+    return G.SolverParameters(; (k => getfield(p, k) for k in fieldnames(typeof(p)))...,
+        Pm=1.0, include_magnetic=false)
 end
 
-# ---- Initial conditions ------------------------------------------------------
-# Temperature: conductive background + the Eq.(9) perturbation. The perturbation
-# is a physical pattern (sin⁴θ cos4φ); the faithful route is to build T(r,θ,φ) on
-# the grid and analyze to spectral (shtnskit_physical_to_spectral!). The conductive
-# l=0 part is installed by initialize_temperature_field! (now √4π-correct).
-# TODO: add the Eq.(9) perturbation via physical construction + analysis.
-#
-# Magnetic: Eqs.(10–12) give B in PHYSICAL components. Installing it requires the
-# vector analysis (physical→tor/pol), which currently goes through the poloidal
-# reconstruction under investigation — so a faithful magnetic IC is BLOCKED until
-# that is resolved. TODO once the reconstruction is fixed/validated.
-function christensen_temperature_perturbation(r, θ, φ; A = 0.1)
-    x = 2r - R_I - R_O
-    return (210A / sqrt(17920π)) * (1 - 3x^2 + 3x^4 - x^6) * sin(θ)^4 * cos(4φ)
+christensen_temperature_perturbation(r, θ, φ; A=0.1) =
+    (210A / sqrt(17920π)) * (1 - (2r-R_I-R_O)^2)^3 * sin(θ)^4 * cos(4φ)
+
+function case1_mode(f, l, m)
+    G.local_spectral_storage_slot(f.config, G.get_mode_index(f.config, l, m))
 end
 
-# ---- Diagnostics (benchmark normalization) -----------------------------------
-# Convert GeoDynamo's raw vector energy to E_kin=(1/2V_s)∫u² and
-# E_mag=(1/(2 V_s E Pm))∫B². The exact ∫(·)dV from GeoDynamo's tracker must be
-# reconciled with vector_energy's normalization first (see header).
-# TODO: implement once vector_energy's normalization is confirmed.
+function initialize_case1(params)
+    MPI.Initialized() || MPI.Init()
+    state = G.initialize_solver_state(Float64; params)
+    G.initialize_solver_fields!(state)
+    (; velocity, magnetic, temperature) = state.fields
+    for f in (velocity.toroidal, velocity.poloidal, magnetic.toroidal, magnetic.poloidal,
+            temperature.spectral)
+        fill!(f.data_real, 0)
+        fill!(f.data_imag, 0)
+    end
+    r = view(state.runtime.outer_core_domain.r, :, 4)
+    function set_mode!(f, l, m, values)
+        slot = case1_mode(f, l, m)
+        isnothing(slot) || (view(parent(f.data_real), slot, :) .= values)
+    end
+    # Orthonormal complex harmonics, with both signs of m represented by a
+    # single stored coefficient. B_r = l(l+1)P/r² and B_φ = T ∂θY for m=0.
+    set_mode!(temperature.spectral, 0, 0, @. sqrt(4π) * (R_O * R_I/r - R_I))
+    set_mode!(temperature.spectral, 4, 4, @. 0.1 * (1 - (2r-R_I-R_O)^2)^3)
+    set_mode!(magnetic.poloidal, 1, 0,
+        @. (5/8) * (8R_O - 6r - 2R_I^4/r^3) * r^2 / (2sqrt(3/(4π))*sqrt(2)))
+    set_mode!(magnetic.toroidal, 2, 0,
+        @. -10sin(π*(r-R_I)) / (3sqrt(5/(4π))*sqrt(2)))
+    return state
+end
 
-# ---- Driver ------------------------------------------------------------------
-function run_case1(; mode::Symbol = :smoke, steps::Int = mode === :full ? 100_000 : 50)
-    params = case1_parameters(; mode)
-    state  = G.initialize_simulation(params)
-    # G.run_simulation!(state; nsteps=steps)   # long for :full
-    @info "Christensen Case-1 scaffold initialized" mode nr=params.nr lmax=params.lmax Ek=params.Ek Ra=params.Ra Pm=params.Pm
-    @info "Reference (converged)" REF
-    @warn """SCAFFOLD: parameter Ra mapping, magnetic IC, energy normalization, and a
-             full run are still required (see header). Output is diagnostic, not a pass."""
+function case1_energies(state)
+    dom = state.runtime.outer_core_domain
+    return (Ekin=G.compute_kinetic_energy(state.fields.velocity, dom)/(V_S*PM_CASE1^2),
+        Emag=2G.compute_magnetic_energy(state.fields.magnetic, dom)/(V_S*E_CASE1*PM_CASE1))
+end
+
+# Recover the band-limited values between longitude nodes. All ranks contribute
+# their share of the equatorial ring before finding its positive-slope zero.
+function case1_point(state)
+    (; velocity, magnetic, temperature) = state.fields
+    dom = state.runtime.outer_core_domain
+    cfg = velocity.toroidal.config
+    G.refresh_velocity_physical_fields!(velocity, dom)
+    G.refresh_magnetic_physical_fields!(magnetic, dom)
+    G.sync_output_physical_scalars!(state)
+    rings = zeros(cfg.nlon, 4)
+    θrange, φrange, rrange = ntuple(d -> G.local_range(cfg.pencils.r, d), 3)
+    θmid, rmid = (cfg.nlat+1)÷2, (dom.N+1)÷2
+    if θmid in θrange && rmid in rrange
+        θ, k = θmid-first(θrange)+1, rmid-first(rrange)+1
+        fields = (velocity.velocity.r_component, temperature.temperature,
+            velocity.velocity.φ_component, magnetic.magnetic.θ_component)
+        for (j, f) in enumerate(fields)
+            rings[φrange, j] .= view(parent(f.data), θ, :, k)
+        end
+    end
+    MPI.Allreduce!(rings, MPI.SUM, G.get_comm())
+    cross = findfirst(i -> rings[i, 1] <= 0 < rings[mod1(i+1, cfg.nlon), 1], 1:cfg.nlon)
+    isnothing(cross) && return (T=NaN, uφ=NaN, Bθ=NaN)
+    coeff = rfft(rings, 1) ./ cfg.nlon
+    sample(j, φ) = real(coeff[1,j]) + 2sum(real(coeff[m+1,j]*cis(m*φ)) for m in 1:cfg.mmax)
+    lo, hi = 2π*(cross-1)/cfg.nlon, 2π*cross/cfg.nlon
+    for _ in 1:48
+        mid = (lo+hi)/2
+        if sample(1, mid) > 0
+            hi = mid
+        else
+            lo = mid
+        end
+    end
+    φ = (lo+hi)/2
+    return (T=sample(2, φ), uφ=sample(3, φ)/PM_CASE1, Bθ=sqrt(2)*sample(4, φ))
+end
+
+function case1_phase_coefficient(state)
+    f = state.fields.temperature.spectral
+    k = (state.parameters.nr+1)÷2
+    slot = case1_mode(f, 4, 4)
+    z = isnothing(slot) ? 0.0im : complex(parent(f.data_real)[slot,k], parent(f.data_imag)[slot,k])
+    return MPI.Allreduce(z, MPI.SUM, G.get_comm())
+end
+
+function run_case1(; mode::Symbol=:smoke, dt=mode === :full ? 1e-5 : 2e-5, steps=mode === :full ? ceil(Int,15/(PM_CASE1*dt)) : 10,
+        check=mode === :full, kwargs...)
+    steps >= 1 || throw(ArgumentError("steps must be positive"))
+    params = case1_parameters(; mode, dt, kwargs...)
+    check && steps*dt*PM_CASE1 < 15-1e-12 && throw(ArgumentError("full comparison requires 15 viscous times"))
+    state = initialize_case1(params)
+    # Measure terminal drift over at most 0.05 viscous times to resolve the phase of m=4.
+    drift_steps = clamp(round(Int, 0.05/(dt*PM_CASE1)), 1, steps)
+    z0 = case1_phase_coefficient(state)
+    for step in 1:steps
+        G.solver_step!(state)
+        if step == steps - drift_steps
+            z0 = case1_phase_coefficient(state)
+        end
+    end
+    z1 = case1_phase_coefficient(state)
+    ω = iszero(z0*z1) ? NaN : -angle(z1*conj(z0))/(4*PM_CASE1*dt*drift_steps)
+    result = (; case1_energies(state)..., case1_point(state)..., ω)
+    G.get_rank() == 0 && @info "Christensen Case 1" mode steps viscous_time=PM_CASE1*state.time result
+    all(isfinite, values(result)) || error("Nonfinite Case 1 diagnostics: $result")
+    if check
+        failures = [k for k in keys(REF) if abs(result[k]-REF[k]) > TOL[k]]
+        isempty(failures) || error("Case 1 outside published tolerances for $failures: measured $result, reference $REF")
+    end
     return state
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    run_case1(; mode = :smoke)
+    run_case1(; mode=Symbol(isempty(ARGS) ? "smoke" : only(ARGS)))
 end

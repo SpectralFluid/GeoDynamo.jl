@@ -90,7 +90,7 @@ function synthesize_magnetic(cfg, lvals, mvals, mtor_r, mtor_i, mpol_r, mpol_i, 
                 S[l+1,m+1] = complex(mpol_r[i,k], mpol_i[i,k])
             end
         end
-        bt[:,:,k], bp[:,:,k] = SHsphtor_to_spat(cfg, S, T; real_output=true)
+        bt[:,:,k], bp[:,:,k] = synthesis_sphtor(cfg, S, T; real_output=true)
         rr = (rvec === nothing) ? 1.0 : rvec[k]
         if rr > eps()
             Q = zeros(ComplexF64, lmax+1, mmax+1)

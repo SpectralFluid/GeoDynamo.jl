@@ -107,8 +107,7 @@ end
 """
     ZeroIC()
 
-Leave the field at its default (zero) initial state.  This is a no-op: after
-`initialize_solver_state` all fields are already zero-initialized.
+Set the selected field and its nonlinear history to zero.
 """
 struct ZeroIC end
 
@@ -268,14 +267,31 @@ function _apply_initial_condition!(
 end
 
 # --- ZeroIC --------------------------------------------------------------------
-#
-# Fields are zero-initialised by `initialize_solver_state`, so this is a no-op.
 
-function _apply_initial_condition!(
-        model::GeodynamoModel,
-        field::Symbol,
-        ::ZeroIC
-)
+function _zero_ic_data!(f::SHTnsSpecField)
+    fill!(parent(f.data_real), 0)
+    fill!(parent(f.data_imag), 0)
+end
+_zero_ic_data!(f::SHTnsPhysField) = fill!(parent(f.data), 0)
+function _zero_ic_data!(f::SHTnsVectorField)
+    foreach(_zero_ic_data!, (f.r_component, f.θ_component, f.φ_component))
+end
+
+function _apply_initial_condition!(model::GeodynamoModel, field::Symbol, ::ZeroIC)
+    f = _get_field(model, field)
+    if f isa AbstractScalarField
+        foreach(_zero_ic_data!, (getproperty(f, field), f.gradient, f.spectral,
+            f.nonlinear, f.prev_nonlinear))
+    else
+        foreach(_zero_ic_data!, (f.toroidal, f.poloidal, f.nl_toroidal, f.nl_poloidal,
+            f.prev_nl_toroidal, f.prev_nl_poloidal))
+        if field === :velocity
+            foreach(_zero_ic_data!, (f.velocity, f.vorticity, f.ζᵀ, f.ζᴾ))
+        else
+            foreach(_zero_ic_data!, (f.magnetic, f.current, f.toroidal_ic, f.poloidal_ic))
+        end
+    end
+    model.state.runtime.timestep_state.needs_ab2_bootstrap = true
     return model
 end
 

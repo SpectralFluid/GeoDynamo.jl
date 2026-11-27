@@ -30,7 +30,7 @@
 # SHTnsBuffers holder owned by the config.  Both are build-once.
 # =============================================================================
 
-using SHTnsKit
+import SHTnsKit
 using PencilArrays
 using MPI
 

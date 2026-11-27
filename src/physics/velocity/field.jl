@@ -16,9 +16,9 @@
 # The non-dimensional momentum equation advanced by the solver in magnetic
 # diffusion time scaling:
 #
-#   E ∂u/∂t = E(u×ω) - ẑ×u - ∇p*
+#   M ∂u/∂t = M(u×ω) - ẑ×u - ∇p*
 #             + (Pm/Pr)Ra·T·r·r̂ + (Pm/Sc)Ra_C·C·r·r̂
-#             + (1/Pm)(∇×B)×B + E∇²u
+#             + (∇×B)×B + E∇²u
 #
 # where:
 #   E  = ν/(2Ωd²)  : Ekman number (ratio of viscous to Coriolis forces)
@@ -26,7 +26,7 @@
 #   Pr = ν/κ       : Prandtl number (viscous/thermal diffusivity)
 #   Ra             : Modified Rayleigh number (buoyancy driving)
 #
-# The mass coefficient E is applied by the time-stepping matrices. The explicit
+# The mass coefficient M = E/Pm is applied by the time-stepping matrices. The explicit
 # force accumulator stores the non-diffusive right-hand side shown above.
 #
 # ================================================================================
@@ -35,7 +35,7 @@
 #
 # For incompressible flow (∇·u = 0), velocity is decomposed as:
 #
-#   u = ∇×(T r̂) + ∇×∇×(P r̂)
+#   u = −∇×(r T r̂) + ∇×∇×(P r̂)
 #
 # where:
 #   T(r,θ,φ) = Toroidal scalar potential (purely tangential flow)
@@ -541,16 +541,13 @@ function compute_velocity_nonlinear!(𝒰::SHTnsVelocityFields{T},
     shtnskit_vector_synthesis!(𝒰.ζᵀ, 𝒰.ζᴾ, 𝒰.vorticity; domain = outer_core_domain)
 
     # Step 4: Compute all nonlinear terms with enhanced memory access patterns
+    if mag_field isa SHTnsMagneticFields
+        refresh_magnetic_physical_fields!(mag_field, outer_core_domain)
+        refresh_current_physical_fields!(mag_field, outer_core_domain)
+    end
     compute_all_nonlinear_terms!(𝒰, temp_field, comp_field, mag_field, outer_core_domain)
 
-    # Step 5: Use enhanced vector analysis with efficient data layout
-    # (geometry-blind since the ball grid has no r=0 node — off-center grid).
-    # Pass the domain so vector_physical_to_spectral! runs the Stage-2 solenoidal
-    # recovery (poloidal from the RADIAL force component): without it the radial
-    # buoyancy / Lorentz force is silently dropped and the poloidal RHS reduces to
-    # the raw spheroidal scalar — the "convection-can't-start-from-rest" bug.
-    shtnskit_vector_analysis!(𝒰.advection_physical, 𝒰.nl_toroidal, 𝒰.nl_poloidal;
-        domain = outer_core_domain)
+    finish_velocity_nonlinear!(𝒰, nothing, nothing, 𝒰.parameters)
 end
 
 # =================================================
@@ -562,10 +559,10 @@ end
 # Vorticity ζ = ∇×u is computed in spectral space using the curl operator
 # for toroidal-poloidal decomposition.
 #
-# For a vector field V = ∇×(T r̂) + ∇×∇×(P r̂), the curl satisfies:
+# For the stored potentials of a solenoidal field, the curl satisfies:
 #
-#   (∇×V)_toroidal = [l(l+1)/r² - d²/dr² - (2/r)d/dr] V_poloidal
-#   (∇×V)_poloidal = -l(l+1)/r² V_toroidal
+#   (∇×V)_toroidal = [d²/dr² − l(l+1)/r²] V_poloidal / r
+#   (∇×V)_poloidal = −r V_toroidal
 #
 # This is the SAME formula used for:
 #   - Vorticity: ζ = ∇×u (this function)
@@ -592,84 +589,22 @@ end
 """
     compute_all_nonlinear_terms!(𝒰, temp_field, comp_field, mag_field, domain)
 
-Compute all nonlinear forcing terms for the momentum equation.
-
-# Governing Equation (Dimensional)
-
-In a rotating reference frame with angular velocity Ω:
-
-∂u/∂t = -u×ω - ∇p/ρ + 2Ω(ẑ×u) + ν∇²u + (αg/ρ)T·r̂ + (Δρg/ρ)C·r̂ + (1/μ₀ρ)(∇×B)×B
-
-where:
-- u: velocity, ζ = ∇×u: vorticity
-- Ω: rotation rate, ẑ: rotation axis
-- ν: kinematic viscosity
-- α: thermal expansion coefficient, g: gravity
-- T: temperature perturbation, C: composition perturbation
-- B: magnetic field, μ₀: permeability
-
-# Non-Dimensionalization (Magnetic Diffusion Time Scaling)
-
-Length scale: d (shell thickness or ball radius)
-Time scale: τ = d²/η (magnetic diffusion time)
-Velocity scale: U = η/d
-Magnetic field scale: B₀
-Temperature scale: ΔT
-
-Dimensionless parameters:
-- E = ν/(Ω d²): Ekman number
-- Pm = ν/η: Magnetic Prandtl number
-- Pr = ν/κ: Prandtl number
-- Sc = ν/D: Schmidt number
-- Ra = (αgΔT d³)/(νκ): Rayleigh number
-- Ra_C = (Δρg d³)/(ρνD): Compositional Rayleigh number
-
-# Non-Dimensional Momentum Equation (magnetic diffusion time scaling)
-
-E·∂ũ/∂τ = E(ũ×ω̃) - ẑ×ũ - ∇p̃*
-          + (Pm/Pr)·Ra·T̃·r·r̂ + (Pm/Sc)·Ra_C·C̃·r·r̂
-          + (1/Pm)(∇×B̃)×B̃ + E∇²ũ
-
-where:
-  - τ = L²/η (magnetic diffusion time scaling)
-  - E = ν/(2ΩL²) is the Ekman number
-  - r factor in buoyancy represents linear gravity profile g(r) ∝ r
-
-# Implementation Notes
-
-The explicit RHS entering the time integrator is:
-RHS = E·(ũ×ω̃) - (ẑ×ũ) + (Pm/Pr)·Ra·T̃·r·r̂ + (Pm/Sc)·Ra_C·C̃·r·r̂ + (1/Pm)(∇×B̃)×B̃
-
-Coefficients (magnetic diffusion time scaling, mass coeff = E on du/dt):
-  - Advection: E
-  - Coriolis: 1 (no scaling)
-  - Thermal buoyancy: (Pm/Pr) * Ra * r (with radial factor)
-  - Compositional buoyancy: (Pm/Sc) * Ra_C * r (with radial factor)
-  - Lorentz: 1/Pm
-
-Viscous diffusion is treated implicitly with coefficient E (Ekman number).
-Mass coefficient E is applied in the time-stepping matrices.
+Assemble the explicit momentum force on the physical grid. In magnetic diffusion
+units the velocity scale is η/d, the field scale is √(2Ωρμη) and the mass
+coefficient is M = Ek/Pm. The force is M(u×ω) − ẑ×u + J×B plus radial
+thermal and compositional buoyancy. The timesteppers apply the mass and Ek∇²u.
 """
 function compute_all_nonlinear_terms!(𝒰::SHTnsVelocityFields{T},
         temp_field, comp_field, mag_field,
         domain::RadialDomain) where {T}
     params = 𝒰.parameters
-    Ek = params.Ek
     Pm = params.Pm
     Pr = params.Pr
     Sc = params.Sc
     Ra = params.Ra
     RaC = params.RaC
 
-    # This fused kernel assembles every explicit momentum forcing term in one
-    # physical-space sweep so advection, Coriolis, buoyancy, and Lorentz
-    # contributions share the same cache-friendly field loads.
-    # Compute all forces using magnetic diffusion time scaling.
-    # The momentum equation (mass coeff Ek on du/dt):
-    #   E·du/dt = Ek·(u×ω) - (z×u) + buoyancy + (1/Pm)·(j×B) + E·∇²u
-    # Mass coefficient Ek is applied in the time-stepping matrices.
-
-    advection_coeff = T(Ek)
+    advection_coeff = T(velocity_mass(params))
 
     # Get all data views
     vᵣ = parent(𝒰.velocity.r_component.data)
@@ -695,7 +630,7 @@ function compute_all_nonlinear_terms!(𝒰::SHTnsVelocityFields{T},
     θ_range = range_local(config.pencils.r, 1)  # global theta indices for this rank
 
     # Main fused computation loop with enhanced indexing (parallel over r-slices)
-    # Advection has coefficient E, Coriolis has coefficient 1
+    # Advection has coefficient Ek/Pm, Coriolis has coefficient 1
     adv_coeff = advection_coeff
     @inbounds Threads.@threads for k in 1:local_size[3]
         # Get radius for this level using pencil range
@@ -748,10 +683,7 @@ function compute_all_nonlinear_terms!(𝒰::SHTnsVelocityFields{T},
         end
     end
 
-    # Add buoyancy forces: (Pm/Pr)*Ra*r (thermal), (Pm/Sc)*Ra_C*r (compositional)
-    # Buoyancy coefficient is (Pm/Pr)·Ra (with radial factor r)
-    # Buoyancy: (Pm/Pr)·Ra (thermal), (Pm/Sc)·Ra_C (compositional)
-    # Fortran coefficient form: PrT * qRaT * r, PrC * qRaC * r
+    # Both scalars drive radial buoyancy in the linear gravity profile.
     if temp_field !== nothing
         buoyancy_factor = (Pm / Pr) * Ra
         add_thermal_buoyancy_force!(adv_r, temp_field, buoyancy_factor, domain)
@@ -880,10 +812,6 @@ end
 function add_lorentz_force!(𝒰::SHTnsVelocityFields{T},
         mag_field::SHTnsMagneticFields{T},
         domain::RadialDomain) where {T}
-    Pm = 𝒰.parameters.Pm
-
-    # Compute Lorentz force F = (1/Pm)(∇ × B) × B with vectorization.
-
     # Step 1: Use pre-computed current density from magnetic field (j = ∇×B)
 
     # Step 2: Compute j × B with enhanced vectorization
@@ -899,14 +827,12 @@ function add_lorentz_force!(𝒰::SHTnsVelocityFields{T},
     adv_θ = parent(𝒰.advection_physical.θ_component.data)
     adv_φ = parent(𝒰.advection_physical.φ_component.data)
 
-    # Fused loop for j × B (Lorentz coefficient = 1/Pm, Fortran convention)
-    lorentz_coeff = T(1.0 / Pm)
     @inbounds @simd for idx in eachindex(j_r)
         if idx <= length(B_r)
             # Add Lorentz force to existing forces
-            adv_r[idx] += lorentz_coeff * (j_θ[idx] * B_φ[idx] - j_φ[idx] * B_θ[idx])
-            adv_θ[idx] += lorentz_coeff * (j_φ[idx] * B_r[idx] - j_r[idx] * B_φ[idx])
-            adv_φ[idx] += lorentz_coeff * (j_r[idx] * B_θ[idx] - j_θ[idx] * B_r[idx])
+            adv_r[idx] += (j_θ[idx] * B_φ[idx] - j_φ[idx] * B_θ[idx])
+            adv_θ[idx] += (j_φ[idx] * B_r[idx] - j_r[idx] * B_φ[idx])
+            adv_φ[idx] += (j_r[idx] * B_θ[idx] - j_θ[idx] * B_r[idx])
         end
     end
 end
@@ -1018,56 +944,8 @@ end
 Compute the global kinetic energy of the current velocity state from its
 spectral toroidal-poloidal coefficients.
 """
-function compute_kinetic_energy(𝒰::SHTnsVelocityFields{T}, outer_core_domain::RadialDomain) where {T}
-    # Compute kinetic energy with configuration-aware integration
-
-    tor_real = parent(𝒰.toroidal.data_real)
-    tor_imag = parent(𝒰.toroidal.data_imag)
-    pol_real = parent(𝒰.poloidal.data_real)
-    pol_imag = parent(𝒰.poloidal.data_imag)
-
-    local_energy = zero(Float64)
-
-    # Use configuration pencils for consistent range access
-    # CRITICAL: Both lm_range and r_range must come from the SAME pencil (spec)
-    # since spectral field data is distributed using pencils.spec
-    config = 𝒰.toroidal.config
-    lm_range = local_spectral_mode_indices(config)
-    r_range = range_local(config.pencils.spec, 3)
-
-    @inbounds for lm_idx in lm_range
-        if lm_idx <= 𝒰.toroidal.nlm
-            slot = local_spectral_storage_slot(config, lm_idx)
-            slot === nothing && continue
-            l_factor = 𝒰.l_factors[lm_idx]
-
-            # Spectral kinetic energy weight: l(l+1) for toroidal-poloidal decomposition.
-            # Parseval factor: m>0 coefficients carry double the energy of m=0 (the
-            # -m conjugate partner is not stored in the m>=0-only real-field layout).
-            mweight = (config.m_values[lm_idx] == 0) ? 1.0 : 2.0
-            weight = Float64(l_factor) * mweight
-
-            @simd for r_idx in r_range
-                local_r = r_idx - first(r_range) + 1
-                if local_r <= size(tor_real, 3)
-                    # Include radial weight for spherical integration
-                    r = outer_core_domain.r[r_idx, 4]
-                    r_weight = r^2 * outer_core_domain.integration_weights[r_idx]
-
-                    local_energy += weight * r_weight *
-                                    (
-                                        local_spectral_value(tor_real, slot, local_r)^2 +
-                                        local_spectral_value(tor_imag, slot, local_r)^2 +
-                                        local_spectral_value(pol_real, slot, local_r)^2 +
-                                        local_spectral_value(pol_imag, slot, local_r)^2
-                                    )
-                end
-            end
-        end
-    end
-
-    # Global sum
-    return 0.5 * MPI.Allreduce(local_energy, MPI.SUM, get_comm())
+function compute_kinetic_energy(𝒰::SHTnsVelocityFields, domain::RadialDomain)
+    return _toroidal_poloidal_energy(𝒰.toroidal, 𝒰.poloidal, domain)
 end
 
 """

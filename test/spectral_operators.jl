@@ -30,6 +30,30 @@ const G = GeoDynamo
     set!(a, l, m, v) = (a[l + 1, m + 1] = v)
     get(a, l, m) = a[l + 1, m + 1]
 
+    @testset "gradient of cos(θ) on the Gauss grid" begin
+        alm = newalm()
+        set!(alm, 1, 0, sqrt(4π / 3))
+        gθ, gφ = zeros(nlat, nlon), zeros(nlat, nlon)
+        G.spectral_gradient!(cfg, alm, gθ, gφ)
+        @test maximum(abs, gθ .+ sin.(cfg.theta_grid)) < 1e-12
+        @test maximum(abs, gφ) < 1e-12
+    end
+
+    @testset "radial, spheroidal and toroidal coefficients round-trip" begin
+        @test G.get_shtnskit_version_info().has_qst_transforms
+        q, s, t = newalm(), newalm(), newalm()
+        set!(q, 0, 0, 1.0)
+        set!(s, 2, 1, 0.5 - 0.25im)
+        set!(t, 3, 2, -0.3 + 0.1im)
+        spatial = ntuple(_ -> zeros(nlat, nlon), 3)
+        recovered = ntuple(_ -> newalm(), 3)
+        G.shtnskit_qst_to_spatial!(cfg, q, s, t, spatial...)
+        G.shtnskit_spatial_to_qst!(cfg, spatial..., recovered...)
+        for (actual, expected) in zip(recovered, (q, s, t))
+            @test actual ≈ expected atol = 1e-12
+        end
+    end
+
     @testset "apply_horizontal_laplacian! scales by -l(l+1)" begin
         a = newalm()
         set!(a, 0, 0, 3.0 + 0im)

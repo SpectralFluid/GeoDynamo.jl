@@ -596,13 +596,8 @@ end
 end
 
 # ===========================================================================
-# Legacy compute_velocity_nonlinear! must pass `domain` to the vector analysis,
-# so the Stage-2 solenoidal recovery folds the RADIAL force component (buoyancy /
-# Lorentz) into the poloidal nonlinear. Without it the radial force is silently
-# dropped (the poloidal reduces to the raw spheroidal scalar of the tangential
-# part) — the "convection-can't-start-from-rest" bug.
-# ===========================================================================
-@testset "legacy velocity nonlinear: radial force recovered only with domain" begin
+# Radial forcing belongs to Q in the pressure-free poloidal equation.
+@testset "Radial synthesis and pressure-free buoyancy projection" begin
     cfg, dom = _fp_setup()
     r_range = GeoDynamo.range_local(cfg.pencils.r, 3)
 
@@ -630,10 +625,17 @@ end
     @test pol0_norm < 1e-8     # radial force lost without domain
     @test pol1_norm > 1e-6     # radial force recovered with domain
 
-    # The fix: compute_velocity_nonlinear! must pass the domain to the analysis.
-    # Normalize CRLF→LF so the literal "\n" in the pattern matches on Windows
-    # (git checks out source with \r\n there, which broke this static check).
-    src = replace(read(joinpath(@__DIR__, "..", "src", "physics", "velocity", "field.jl"), String),
-        "\r\n" => "\n")
-    @test occursin("𝒰.nl_poloidal;\n        domain = outer_core_domain)", src)
+    # Exercise the public momentum routine on the same known forcing.
+    # For F = rY₁₀ r̂ the W source ∂ᵣ(rS) − Q is exactly −rY₁₀.
+    model = GeodynamoModel(SphericalShellGrid(lmax=cfg.lmax, nlat=cfg.nlat,
+        nlon=cfg.nlon, nr=dom.N); Ra=1, Pm=1, Pr=1)
+    set!(model; velocity=ZeroIC())
+    GeoDynamo.compute_velocity_nonlinear!(model.velocity, Ygrid, nothing, nothing,
+        model.state.runtime.outer_core_domain)
+    nl = model.velocity.nl_poloidal
+    slot = GeoDynamo.local_spectral_storage_slot(nl.config, GeoDynamo.get_mode_index(nl.config, 1, 0))
+    if slot !== nothing
+        @test view(parent(nl.data_real), slot, :) ≈ -dom.r[:,4]
+        @test maximum(abs, view(parent(nl.data_imag), slot, :)) < 1e-12
+    end
 end

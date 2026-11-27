@@ -208,6 +208,7 @@ function Simulation(model::GeodynamoModel;
                 restart_time = Float64(get(metadata, "current_time", model.state.time))
                 restart_step = Int(get(metadata, "current_step", model.state.step))
                 reset_solver_clock!(model.state; time = restart_time, step = restart_step)
+                model.clock.last_dt = get(restart_data, "last_timestep", 0.0)
                 restored_output_tracker = tracker
                 @info "Simulation: loaded restart from $restart_from" time=model.state.time
             catch e
@@ -254,7 +255,9 @@ function Simulation(model::GeodynamoModel;
     isempty(control_errors) || throw(ArgumentError(
         "Simulation: invalid run controls: " * join(control_errors, "; ")))
     model.state.parameters = new_params
-    if dt_f != old_timestep
+    if dt_f != old_timestep ||
+       _timestepper_implicit_theta(p.timestepper, p) !=
+       _timestepper_implicit_theta(new_params.timestepper, new_params)
         rebuild_solver_implicit_matrices!(model.state, dt_f)
         model.state.runtime.timestep_state.dt = dt_f
     end
@@ -400,8 +403,9 @@ function time_step!(sim::Simulation)
     else
         time_step!(sim.model, sim.dt)
     end
-    _run_callbacks!(sim)
-    _run_output_writers!(sim)
+    ctx = _schedule_context(sim)
+    _run_callbacks!(sim, ctx)
+    _run_output_writers!(sim, ctx)
     return sim
 end
 
@@ -421,7 +425,14 @@ function _gpu_time_step!(sim::Simulation)
         # every step since the last sync is overwritten and the fields silently
         # rewind while the clock keeps counting.
         _gpu_sync_host!(sim)
-        time_step!(model, sim.dt)               # CPU bootstrap step
+        # A continued run already has the previous nonlinear terms. Pack that
+        # state directly so its next step uses the same integrator as before.
+        resume_device = sim._gpu_state === nothing && state.is_initialized &&
+            state.step > 0 && sim.dt == state.parameters.timestep &&
+            (!_solver_uses_two_step_history(state.parameters.timestepper) ||
+             (!state.runtime.timestep_state.needs_ab2_bootstrap &&
+              state.runtime.timestep_state.previous_dt == sim.dt))
+        resume_device || time_step!(model, sim.dt)
         gst = build_gpu_solver_state(state)
         erk = state.parameters.timestepper isa ExponentialRungeKutta2 ? build_gpu_erk2_state(state) : nothing
         arch = state.backend.architecture
@@ -434,7 +445,7 @@ function _gpu_time_step!(sim::Simulation)
         sim._gpu_dt = sim.dt
         sim._gpu_src = _gpu_source_snapshot(state)
         sim._gpu_bc = _gpu_bc_snapshot(state)
-        return sim
+        resume_device || return sim
     end
     # The bundle bakes boundary endpoint values and the internal-source profiles
     # at BUILD time and is only rebuilt on a Δt change, so the scope limits have
@@ -461,6 +472,7 @@ function _gpu_time_step!(sim::Simulation)
     # Advance BOTH clocks. `runtime.timestep_state` is what get_current_simulation_time
     # (bcs/integration.jl) and the ERK2 diagnostics read; leaving it at the bootstrap
     # value makes them see a frozen time for the whole device run.
+    state.runtime.timestep_state.previous_dt = sim.dt
     reset_solver_clock!(state; time = state.time + sim.dt, step = state.step + 1)
     sync_clock!(model.clock, state)        # counters are host-side — no device read
     model.clock.last_dt = sim.dt

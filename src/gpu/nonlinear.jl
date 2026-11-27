@@ -21,7 +21,7 @@ end
     gpu_cross!(out_r, out_θ, out_φ, a_r, a_θ, a_φ, b_r, b_θ, b_φ, coeff) -> nothing
 
 Overwrite `out = coeff·(a×b)` component-wise.  Cross-product order matches the CPU
-Lorentz (`coeff=1/Pm`), velocity advection (`coeff=E`), and induction (`coeff=1`).
+Lorentz (`coeff=1`), velocity advection (`coeff=Ek/Pm`), and induction (`coeff=1`).
 """
 function gpu_cross!(out_r, out_θ, out_φ, a_r, a_θ, a_φ, b_r, b_θ, b_φ, coeff)
     @. out_r = coeff * (a_θ * b_φ - a_φ * b_θ)

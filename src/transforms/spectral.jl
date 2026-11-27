@@ -36,7 +36,7 @@
 #
 # ================================================================================
 
-using SHTnsKit
+import SHTnsKit
 using PencilArrays
 using PencilFFTs
 using FFTW
@@ -44,12 +44,11 @@ using LinearAlgebra
 using Base.Threads
 
 # ================================================================================
-# SHTnsKit v1.2+ Feature Flags
+# SHTnsKit feature flags
 # ================================================================================
-# These flags indicate which v1.2+ features are available and should be used
 
 const SHTNSKIT_USE_DISTRIBUTED = true      # Use dist_analysis/dist_synthesis
-const SHTNSKIT_USE_QST = true              # Use SHqst_to_spat/spat_to_SHqst for 3D vectors
+const SHTNSKIT_USE_QST = true              # Use synthesis_qst/analysis_qst for 3D vectors
 const SHTNSKIT_USE_SCRATCH_BUFFERS = true  # Use scratch_spatial/scratch_fft helpers
 
 abstract type AbstractTransformWorkspace end
@@ -117,7 +116,7 @@ mutable struct SHTnsBuffers
     solver_transform_workspace::Union{AbstractTransformWorkspace, Nothing}
 
     # Device metadata (set at config creation)
-    transform_device::Union{AbstractArchitecture, Symbol, Nothing}
+    transform_device::Union{AbstractArchitecture, Nothing}
 
     # SHTnsKit scratch buffers (CPU only, optional)
     spatial_scratch::Union{AbstractArray, Nothing}
@@ -460,10 +459,11 @@ transforms with MPI parallelization.
 - `lmax::Int`: Maximum spherical harmonic degree (required)
 - `mmax::Int=lmax`: Maximum spherical harmonic order (≤ lmax)
 - `nlat::Int`: Number of latitude points. Must be ≥ lmax+1 for numerical accuracy.
-  Defaults to max(lmax+2, 64)
+  Defaults to max(3lmax÷2+1, 64)
 - `nlon::Int`: Number of longitude points. Must be ≥ 2*mmax+1 for alias-free transforms.
-  Powers of 2 are preferred for FFT efficiency.
+  The default also satisfies nlon > 3*mmax for quadratic products.
 - `nr::Int`: Number of radial points (required)
+- `device`: GeoDynamo architecture for transforms. Defaults to `CPU()`.
 - `optimize_decomp::Bool=true`: Whether to optimize MPI process topology
 
 # Returns
@@ -479,36 +479,22 @@ transforms with MPI parallelization.
 # Example
 ```julia
 # Create config for lmax=63 simulation
-config = create_shtnskit_config(lmax=63, nlat=96, nlon=192)
+config = create_shtnskit_config(lmax=63, nlat=96, nlon=192, nr=32)
 ```
 """
 function create_shtnskit_config(; lmax::Int, mmax::Int = lmax,
-        nlat::Int = max(lmax+2, get_default_nlat()),
-        nlon::Int = max(2*lmax+1, 4, get_default_nlon()),
+        nlat::Int = max(dealiased_nlat(lmax), get_default_nlat()),
+        nlon::Int = max(2*lmax+1, dealiased_nlon(mmax), get_default_nlon()),
         nr::Int,
         optimize_decomp::Bool = true,
-        device::Symbol = :cpu,
+        device::Union{AbstractArchitecture, Symbol} = CPU(),
         T::Type{<:AbstractFloat} = Float64)
 
     # Step 1: Create base SHTnsKit configuration
     # Uses Gauss-Legendre quadrature for latitude (exact integration up to degree 2*nlat-1)
     # and uniform grid for longitude (FFT-based)
-    sht_config = device === :cpu ?
-                 SHTnsKit.create_gauss_config(
-        lmax,
-        nlat;
-        mmax = mmax,
-        nlon = nlon,
-        norm = :orthonormal
-    ) :
-                 SHTnsKit.create_gauss_config_gpu(
-        lmax,
-        nlat;
-        mmax = mmax,
-        nlon = nlon,
-        device = device,
-        norm = :orthonormal
-    )
+    sht_config = SHTnsKit.create_gauss_config(
+        lmax, nlat; mmax = mmax, nlon = nlon, norm = :orthonormal)
 
     # Disable precomputed Legendre polynomial tables to avoid version-dependent
     # dimension mismatches between SHTnsKit's table creation and transform code.
@@ -555,28 +541,9 @@ function create_shtnskit_config(; lmax::Int, mmax::Int = lmax,
     # Step 6: Initialize grid coordinates and quadrature weights
     # These are used for physical space operations and integration
 
-    # Physical grids read straight from the SHTnsKit Gauss configuration so the
-    # stored nodes/weights MATCH the transform grid: Gauss-Legendre colatitude
-    # θ ∈ [0, π] (non-uniform), uniform longitude φ ∈ [0, 2π), and the Gauss
-    # quadrature weights (Σw = 2). `_grid` is SHTnsKit-internal but is the only
-    # source guaranteed consistent with the transforms — accessor functions have
-    # been renamed across versions. Warn LOUDLY (never silently substitute a
-    # uniform grid, which corrupts Coriolis terms and all θ-quadrature).
-    _sht_grid = try
-        sht_config._grid
-    catch
-        nothing
-    end
-    if _sht_grid !== nothing
-        theta_grid    = Vector{Float64}(_sht_grid.θ)
-        phi_grid      = Vector{Float64}(_sht_grid.φ)
-        gauss_weights = Vector{Float64}(_sht_grid.w)
-    else
-        @warn "SHTnsKit Gauss grid (`_grid`) unavailable; falling back to a UNIFORM θ grid + unit weights. Physical-space integration (energy/Nusselt) and Coriolis terms will be INACCURATE — check SHTnsKit version compatibility." maxlog = 1
-        theta_grid    = range(0, stop = pi, length = nlat) |> collect |> Vector{Float64}
-        phi_grid      = range(0, stop = 2pi, length = nlon + 1)[1:(end - 1)] |> collect |> Vector{Float64}
-        gauss_weights = ones(Float64, nlat)
-    end
+    theta_grid    = Vector{Float64}(sht_config.θ)
+    phi_grid      = Vector{Float64}(sht_config.φ)
+    gauss_weights = Vector{Float64}(sht_config.w)
 
     # Step 7: Build spectral index to (l,m) mapping arrays
     # These allow quick lookup of the degree l and order m for each spectral index
@@ -602,15 +569,20 @@ function create_shtnskit_config(; lmax::Int, mmax::Int = lmax,
 
     # Step 8: Initialize typed buffer store with device-aware transform metadata
     buffers = SHTnsBuffers()
-    transform_device = SHTnsKit.get_config_device(sht_config)
-    buffers.transform_device = transform_device
+    if device isa Symbol
+        selected = device === :auto ? gpu_backend_device() : device
+        # Legacy device labels also work before a GPU extension is loaded.
+        backend = selected in (:cuda, :gpu) ? _gpu_default_backend() : nothing
+        device = selected === :cpu ? CPU() : GPU(something(backend, selected))
+    end
+    buffers.transform_device = device
 
     # CPU and GPU diverge here on purpose: CPU keeps the eager transform plan,
     # while both CPU and GPU leave the large output buffers lazy so configs do
     # not pay resident-memory cost for transform paths they never touch. GPU
     # configs still skip all CPU-only plan/cache entries; the solver's GPU path
     # dispatches through the non-plan transform entry points instead.
-    if transform_device == :cpu
+    if device isa CPU
         # Create SHTPlan for allocation-free per-radial-level transforms
         # This pre-allocates all working arrays (Legendre, FFT, scratch) once
         try
@@ -1079,12 +1051,7 @@ Print configuration summary for SHTnsKit setup.
 """
 function print_shtnskit_config_summary(
         nlat, nlon, nr, lmax, mmax, nlm, nprocs, memory_estimate)
-    # Get version info for feature flags
-    version = try
-        string(pkgversion(SHTnsKit))
-    catch
-        "≥1.1.15"
-    end
+    version = string(pkgversion(SHTnsKit))
 
     println("\n╔═══════════════════════════════════════════════════════╗")
     println("║         SHTnsKit Configuration Summary                ║")
@@ -1100,7 +1067,7 @@ function print_shtnskit_config_summary(
     println("║   SHTnsKit.jl:      v$(lpad(version,7))                      ║")
     println("║   Memory/process:   $(lpad(memory_estimate,10))                    ║")
     println("║                                                       ║")
-    println("║ v1.1.15+ Features:                                    ║")
+    println("║ Transform features:                                   ║")
     println("║   Distributed transforms: $(SHTNSKIT_USE_DISTRIBUTED ? "enabled " : "disabled")                ║")
     println("║   QST vector transforms:  $(SHTNSKIT_USE_QST ? "enabled " : "disabled")                ║")
     println("║   Scratch buffers:        $(SHTNSKIT_USE_SCRATCH_BUFFERS ? "enabled " : "disabled")                ║")

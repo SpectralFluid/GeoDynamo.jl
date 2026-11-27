@@ -13,14 +13,14 @@
 # - Analysis: Physical → Spectral (forward SH transform)
 #   Computes spherical harmonic coefficients from field values on the grid
 #
-# IMPLEMENTATION STRATEGY (SHTnsKit v1.1.15+):
+# IMPLEMENTATION STRATEGY:
 # --------------------------------------------
 # Uses native SHTnsKit distributed transforms when available:
 # - dist_synthesis() for distributed spectral→physical
 # - dist_analysis() for distributed physical→spectral
-# - dist_SHsphtor_to_spat() for distributed vector synthesis
-# - dist_spat_to_SHsphtor() for distributed vector analysis
-# - SHqst_to_spat() / spat_to_SHqst() for full 3D QST vector transforms
+# - dist_synthesis_sphtor!() for distributed vector synthesis
+# - dist_analysis_sphtor!() for distributed vector analysis
+# - synthesis_qst() / analysis_qst() for full 3D QST vector transforms
 #
 # Fallback implementation for each radial level independently:
 # 1. Extract/prepare spectral coefficients in SHTnsKit's expected format
@@ -350,15 +350,15 @@ Vector synthesis using SHTnsKit spheroidal-toroidal decomposition with PencilArr
 # Toroidal-Poloidal Decomposition
 
 For a solenoidal vector field v (∇·v = 0):
-    v = ∇×(T r̂) + ∇×∇×(P r̂)
+    v = −∇×(r T r̂) + ∇×∇×(P r̂)
 
 where T = toroidal scalar, P = poloidal scalar.
 
 In spherical components:
-    v_r = l(l+1)/r * P * Y_lm   (from poloidal only)
-    v_θ, v_φ from both T and P  (computed by SHTnsKit.SHsphtor_to_spat)
+    v_r = l(l+1)/r² * P * Y_lm   (from poloidal only)
+    v_θ, v_φ from both T and P  (computed by SHTnsKit.synthesis_sphtor)
 
-CRITICAL: SHTnsKit.SHsphtor_to_spat returns ONLY tangential components.
+CRITICAL: SHTnsKit.synthesis_sphtor returns ONLY tangential components.
 The radial component v_r MUST be computed separately from the poloidal scalar.
 
 # Parameters
@@ -391,33 +391,10 @@ Vector analysis using SHTnsKit with PencilArrays.
 
 # Toroidal-Poloidal Analysis
 
-Decomposes a 3D velocity field into toroidal and poloidal scalars.
-
-For a solenoidal vector field v (∇·v = 0):
-    v = ∇×(T r̂) + ∇×∇×(P r̂)
-
-# Mathematical Note on Analysis
-
-SHTnsKit.spat_to_SHsphtor takes (v_θ, v_φ) and returns (P, T).
-
-This is mathematically valid for solenoidal fields because:
-1. The solenoidal constraint ∇·v = 0 couples v_r to (v_θ, v_φ)
-2. The decomposition into T (rotational) and P (potential) parts is unique
-3. The radial component v_r = l(l+1)/r * P is implicitly determined
-
-However, this assumes EXACT solenoidality. In numerical simulations with
-finite precision, v_r may not exactly satisfy ∇·v = 0.
-
-# Alternative: Use Full 3-Component Analysis
-
-For better numerical accuracy, one could use:
-    Q_coeffs = analysis(v_r * r / l(l+1))  # Recover P from v_r
-    S, T = spat_to_SHsphtor(v_θ, v_φ)      # Decompose tangential
-
-Then check: Q_coeffs ≈ S_coeffs (should match for solenoidal field)
-
-Current implementation uses 2-component analysis which is standard practice
-for solenoidal MHD simulations.
+Analyze the tangential field in the SHTnsKit spheroidal and toroidal basis.
+With a radial domain, recover the stored poloidal potential from the radial
+harmonic coefficient Q as P = r² Q/[l(l+1)] for l > 0. In raw spheroidal mode
+(or with no domain) the second output holds the tangential spheroidal coefficient.
 """
 function shtnskit_vector_analysis!(vec_phys::SHTnsVectorField{T},
         tor_spec::SHTnsSpecField{T},
@@ -1194,7 +1171,7 @@ end
     get_shtnskit_performance_stats()
 
 Get performance statistics for SHTnsKit transforms with PencilArrays.
-Returns information about the v1.1.15+ features being used.
+Returns information about the active transform features.
 """
 function get_shtnskit_performance_stats()
     version_info = get_shtnskit_version_info()
@@ -1373,8 +1350,8 @@ end
 Create an SHTnsKit configuration for ERK2 timestepping.
 """
 function create_erk2_config(; lmax::Int, mmax::Int = lmax,
-        nlat::Int = max(lmax+2, get_default_nlat()),
-        nlon::Int = max(2*lmax+1, 4, get_default_nlon()),
+        nlat::Int = max(dealiased_nlat(lmax), get_default_nlat()),
+        nlon::Int = max(2*lmax+1, dealiased_nlon(mmax), get_default_nlon()),
         nr::Int,
         optimize_for_erk2::Bool = true)
     config = create_shtnskit_config(
@@ -1386,19 +1363,19 @@ function create_erk2_config(; lmax::Int, mmax::Int = lmax,
 end
 
 # ================================================================================
-# SHTnsKit v1.1.15+ Enhanced Features
+# SHTnsKit diagnostics and operators
 # ================================================================================
-# These functions leverage new capabilities in SHTnsKit v1.1.15:
+# These wrappers provide:
 # - Energy/power spectrum analysis
 # - Spectral differential operators
 # - QST vector transforms for full 3D fields
-# - Native threading controls
+# - FFTW thread configuration
 # ================================================================================
 
 """
     compute_scalar_energy_spectrum(config::SHTnsKitConfig, alm::Matrix{ComplexF64}; real_field::Bool=true)
 
-Compute the energy spectrum per spherical harmonic degree l using SHTnsKit v1.1.15.
+Compute the energy spectrum per spherical harmonic degree l using SHTnsKit.
 
 # Returns
 Vector of length lmax+1 with energy at each degree l.
@@ -1508,7 +1485,7 @@ function compute_enstrophy(config::SHTnsKitConfig, Tlm::Matrix{ComplexF64}; real
 end
 
 # ================================================================================
-# Spectral Differential Operators (SHTnsKit v1.1.15)
+# Spectral Differential Operators
 # ================================================================================
 
 """
@@ -1516,7 +1493,7 @@ end
                        grad_theta::Matrix{Float64}, grad_phi::Matrix{Float64})
 
 Compute the horizontal gradient of a scalar field in spectral space.
-Uses SHTnsKit.SH_to_grad_spat for efficient computation.
+Uses SHTnsKit's gradient synthesis on the unit sphere.
 
 # Arguments
 - `Slm`: Spectral coefficients of the scalar field
@@ -1525,17 +1502,9 @@ Uses SHTnsKit.SH_to_grad_spat for efficient computation.
 """
 function spectral_gradient!(config::SHTnsKitConfig, Slm::Matrix{ComplexF64},
         grad_theta::Matrix{Float64}, grad_phi::Matrix{Float64})
-    try
-        gt, gp = SHTnsKit.SH_to_grad_spat(config.sht_config, Slm; real_output = true)
-        copyto!(grad_theta, gt)
-        copyto!(grad_phi, gp)
-    catch e
-        # Fallback: compute using synthesis of derivatives
-        @warn "SH_to_grad_spat not available, using fallback gradient computation"
-        # Manual gradient would require implementing derivative operators
-        fill!(grad_theta, 0.0)
-        fill!(grad_phi, 0.0)
-    end
+    gt, gp = SHTnsKit.synthesis_grad(config.sht_config, Slm; real_output = true)
+    copyto!(grad_theta, gt)
+    copyto!(grad_phi, gp)
 end
 
 """
@@ -1597,7 +1566,7 @@ function extract_vorticity_coefficients(config::SHTnsKitConfig, Tlm::Matrix{Comp
 end
 
 # ================================================================================
-# QST Vector Transforms (SHTnsKit v1.1.15)
+# QST Vector Transforms
 # ================================================================================
 # QST decomposition: (Q, S, T) where Q relates to radial component,
 # S (spheroidal/poloidal) and T (toroidal) relate to tangential components.
@@ -1606,7 +1575,7 @@ end
 """
     shtnskit_qst_to_spatial!(config::SHTnsKitConfig, Qlm, Slm, Tlm, vr, vtheta, vphi)
 
-Convert QST spectral coefficients to full 3D spatial vector field using SHTnsKit v1.1.15.
+Convert QST spectral coefficients to full 3D spatial vector field using SHTnsKit.
 
 This is more efficient than separate scalar + vector synthesis as it handles
 all three components in a single call.
@@ -1621,17 +1590,12 @@ function shtnskit_qst_to_spatial!(config::SHTnsKitConfig, Qlm::Matrix{ComplexF64
         Slm::Matrix{ComplexF64}, Tlm::Matrix{ComplexF64},
         vr::Matrix{Float64}, vtheta::Matrix{Float64}, vphi::Matrix{Float64})
     if SHTNSKIT_USE_QST
-        try
-            vr_out, vt_out,
-            vp_out = SHTnsKit.SHqst_to_spat(
-                config.sht_config, Qlm, Slm, Tlm; real_output = true)
-            copyto!(vr, vr_out)
-            copyto!(vtheta, vt_out)
-            copyto!(vphi, vp_out)
-            return
-        catch e
-            @debug "SHqst_to_spat not available, using fallback: $e"
-        end
+        vr_out, vt_out, vp_out = SHTnsKit.synthesis_qst(
+            config.sht_config, Qlm, Slm, Tlm; real_output = true)
+        copyto!(vr, vr_out)
+        copyto!(vtheta, vt_out)
+        copyto!(vphi, vp_out)
+        return
     end
 
     # Fallback: separate synthesis calls
@@ -1645,7 +1609,7 @@ end
 """
     shtnskit_spatial_to_qst!(config::SHTnsKitConfig, vr, vtheta, vphi, Qlm, Slm, Tlm)
 
-Convert full 3D spatial vector field to QST spectral coefficients using SHTnsKit v1.1.15.
+Convert full 3D spatial vector field to QST spectral coefficients using SHTnsKit.
 
 # Arguments
 - `vr`, `vtheta`, `vphi`: Input spatial components
@@ -1657,16 +1621,11 @@ function shtnskit_spatial_to_qst!(config::SHTnsKitConfig, vr::Matrix{Float64},
         vtheta::Matrix{Float64}, vphi::Matrix{Float64},
         Qlm::Matrix{ComplexF64}, Slm::Matrix{ComplexF64}, Tlm::Matrix{ComplexF64})
     if SHTNSKIT_USE_QST
-        try
-            Q_out, S_out,
-            T_out = SHTnsKit.spat_to_SHqst(config.sht_config, vr, vtheta, vphi)
-            copyto!(Qlm, Q_out)
-            copyto!(Slm, S_out)
-            copyto!(Tlm, T_out)
-            return
-        catch e
-            @debug "spat_to_SHqst not available, using fallback: $e"
-        end
+        Q_out, S_out, T_out = SHTnsKit.analysis_qst(config.sht_config, vr, vtheta, vphi)
+        copyto!(Qlm, Q_out)
+        copyto!(Slm, S_out)
+        copyto!(Tlm, T_out)
+        return
     end
 
     # Fallback: separate analysis calls
@@ -1677,24 +1636,17 @@ function shtnskit_spatial_to_qst!(config::SHTnsKitConfig, vr::Matrix{Float64},
 end
 
 # ================================================================================
-# Threading Control (SHTnsKit v1.1.15)
+# Threading Control
 # ================================================================================
 
 """
     set_shtnskit_threads(num_threads::Int)
 
-Configure the number of threads used by SHTnsKit transforms.
-Uses SHTnsKit.shtns_use_threads when available.
+Set the FFTW thread count for subsequently created transform plans.
 """
 function set_shtnskit_threads(num_threads::Int)
-    try
-        SHTnsKit.shtns_use_threads(num_threads)
-        if get_rank() == 0
-            @info "SHTnsKit configured to use $num_threads threads"
-        end
-    catch e
-        @debug "shtns_use_threads not available: $e"
-    end
+    FFTW.set_num_threads(max(1, num_threads))
+    return nothing
 end
 
 """
@@ -1716,7 +1668,7 @@ function get_shtnskit_version_info()
     end
 
     has_qst = try
-        isdefined(SHTnsKit, :SHqst_to_spat)
+        isdefined(SHTnsKit, :synthesis_qst)
     catch
         false
     end
@@ -1753,7 +1705,7 @@ function get_shtnskit_version_info()
 end
 
 # ================================================================================
-# In-Place Transform Functions (SHTnsKit v1.1.15)
+# In-Place Transform Functions
 # ================================================================================
 # These functions use in-place operations to reduce memory allocations
 
@@ -1761,7 +1713,7 @@ end
     shtnskit_synthesis_inplace!(config::SHTnsKitConfig, alm::Matrix{ComplexF64},
                                  f_out::Matrix{Float64})
 
-In-place spectral-to-physical synthesis using SHTnsKit v1.1.15.
+In-place spectral-to-physical synthesis using SHTnsKit.
 Writes result directly to f_out, avoiding allocation of temporary arrays.
 
 # Arguments
@@ -1787,7 +1739,7 @@ end
     shtnskit_analysis_inplace!(config::SHTnsKitConfig, f::Matrix{Float64},
                                 alm_out::Matrix{ComplexF64})
 
-In-place physical-to-spectral analysis using SHTnsKit v1.1.15.
+In-place physical-to-spectral analysis using SHTnsKit.
 Writes result directly to alm_out, avoiding allocation of temporary arrays.
 
 # Arguments
@@ -1810,7 +1762,7 @@ function shtnskit_analysis_inplace!(config::SHTnsKitConfig, f::Matrix{Float64},
 end
 
 # ================================================================================
-# Field Rotation Functions (SHTnsKit v1.1.15)
+# Field Rotation Functions
 # ================================================================================
 # These functions use Wigner D-matrices for efficient field rotations in spectral space
 
@@ -2009,7 +1961,7 @@ function rotate_field_euler!(config::SHTnsKitConfig, alm::Matrix{ComplexF64},
 end
 
 # ================================================================================
-# Horizontal Laplacian Operator (SHTnsKit v1.1.15)
+# Horizontal Laplacian Operator
 # ================================================================================
 
 """
@@ -2132,7 +2084,7 @@ function compute_horizontal_gradient_magnitude(config::SHTnsKitConfig, alm::Matr
 end
 
 # ================================================================================
-# Spectral Filtering Functions (SHTnsKit v1.1.15)
+# Spectral Filtering Functions
 # ================================================================================
 
 """

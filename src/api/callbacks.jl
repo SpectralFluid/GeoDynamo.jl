@@ -300,13 +300,9 @@ Iterates over `sim.callbacks`, builds a `_ScheduleContext` from the current
 simulation state, and fires each callback whose schedule returns `true` from
 `should_fire`.
 """
-function _run_callbacks!(sim)
-    # Rank-consistent elapsed time: a WallTimeInterval callback must fire on the
-    # same iteration on every rank (see `_collective_wtime`).
-    wtime = _collective_wtime(sim)
-    ctx = _ScheduleContext(sim.model.clock.time, sim.model.clock.iteration, wtime)
+function _run_callbacks!(sim, ctx = _schedule_context(sim))
     for cb in values(sim.callbacks)
-        if should_fire(_callback_schedule(cb), ctx)
+        if _scheduled(_callback_schedule(cb), ctx)
             _fire_callback!(cb, sim)
         end
     end

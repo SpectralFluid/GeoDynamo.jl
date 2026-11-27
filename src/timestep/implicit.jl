@@ -48,7 +48,7 @@ function create_shtns_timestepping_matrices(config::SHTnsKitConfig,
     l_values = Vector{Int}(undef, length(unique_l))
     lookup = Dict{Int, Int}()
 
-    # Mass coefficient: c1/dt (Fortran convention: c1=Ek for velocity, c1=1 for others)
+    # Mass coefficient: c1/dt (Fortran convention: c1=Ek/Pm for velocity, c1=1 for others)
     inv_dt = T(mass_coeff / dt)
     θ_T = T(theta)
     minus_θ = -θ_T
@@ -121,9 +121,10 @@ function apply_explicit_operator!(output::SHTnsSpecField{T},
         diffusivity::Float64,
         dt::Float64;
         nl_prev::Union{SHTnsSpecField{T}, Nothing} = nothing,
-        matrices::Union{SHTnsImplicitMatrices{T}, Nothing} = nothing) where {T}
+        matrices::Union{SHTnsImplicitMatrices{T}, Nothing} = nothing,
+        previous_dt::Float64 = dt) where {T}
     if nl_prev !== nothing && matrices !== nothing
-        build_rhs_cnab2!(output, input, nonlinear, nl_prev, dt, matrices)
+        build_rhs_cnab2!(output, input, nonlinear, nl_prev, dt, matrices; previous_dt)
         return output
     end
 
@@ -166,11 +167,18 @@ function apply_explicit_operator!(output::SHTnsSpecField{T},
     return output
 end
 
+# Integrate the line through N(t_n) and N(t_{n-1}) over the upcoming step.
+@inline function ab2_weights(::Type{T}, dt, previous_dt) where {T}
+    previous_weight = iszero(previous_dt) ? zero(T) : T(dt / (2 * previous_dt))
+    return one(T) + previous_weight, previous_weight
+end
+
 """
     build_rhs_cnab2!(rhs, un, nl, nl_prev, dt, matrices)
 
-Build RHS for CNAB2 IMEX: rhs = un/dt + (1-θ)·L·un + (3/2)·nl − (1/2)·nl_prev,
-where θ = matrices.theta and L is the diffusivity-scaled linear operator.
+Build the CNAB2 right-hand side using explicit weights (1+h/(2k), −h/(2k)),
+where h is the upcoming step and k is `previous_dt`. A zero k starts the explicit
+history at first order. The linear part is mass_coeff·un/h + (1-θ)·L·un.
 
 # MPI Safety
 Uses global loop bounds (1:nlm) to ensure all processes call Allreduce
@@ -179,7 +187,7 @@ the same number of times, preventing deadlock with uneven lm distribution.
 function build_rhs_cnab2!(rhs::SHTnsSpecField{T}, un::SHTnsSpecField{T},
         nl::SHTnsSpecField{T}, nl_prev::SHTnsSpecField{T},
         dt::Float64, matrices::SHTnsImplicitMatrices{T};
-        mass_coeff::Float64 = 1.0) where {T}
+        mass_coeff::Float64 = 1.0, previous_dt::Float64 = dt) where {T}
     r_real = parent(rhs.data_real);
     r_imag = parent(rhs.data_imag)
     u_real = parent(un.data_real);
@@ -191,10 +199,9 @@ function build_rhs_cnab2!(rhs::SHTnsSpecField{T}, un::SHTnsSpecField{T},
 
     r_range = get_local_range(un.pencil, 3)
 
-    # Mass coefficient: c1/dt (Fortran convention: c1=Ek for velocity, c1=1 for others)
+    # Mass coefficient: c1/dt (Fortran convention: c1=Ek/Pm for velocity, c1=1 for others)
     inv_dt = T(mass_coeff / dt)
-    three_halves = T(1.5)
-    half = T(0.5)
+    current_weight, previous_weight = ab2_weights(T, dt, previous_dt)
 
     θ_T = T(matrices.theta)
     linear_weight = one(T) - θ_T
@@ -236,11 +243,11 @@ function build_rhs_cnab2!(rhs::SHTnsSpecField{T}, un::SHTnsSpecField{T},
             lr > size(r_real, 3) && continue
 
             value_real = inv_dt * local_spectral_value(u_real, slot, lr) +
-                         three_halves * local_spectral_value(n_real, slot, lr) -
-                         half * local_spectral_value(p_real, slot, lr)
+                         current_weight * local_spectral_value(n_real, slot, lr) -
+                         previous_weight * local_spectral_value(p_real, slot, lr)
             value_imag = inv_dt * local_spectral_value(u_imag, slot, lr) +
-                         three_halves * local_spectral_value(n_imag, slot, lr) -
-                         half * local_spectral_value(p_imag, slot, lr)
+                         current_weight * local_spectral_value(n_imag, slot, lr) -
+                         previous_weight * local_spectral_value(p_imag, slot, lr)
 
             if add_linear
                 value_real += linear_weight * lin_r[r]

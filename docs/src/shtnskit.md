@@ -15,7 +15,7 @@
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-GeoDynamo.jl uses [SHTnsKit.jl](https://github.com/subhk/SHTnsKit.jl) v1.1.15+ for all spherical harmonic operations.
+GeoDynamo.jl uses SHTnsKit 2.x, starting with 2.0.3, for spherical harmonic transforms. [SHTnsKit.jl](https://github.com/SpectralFluid/SHTnsKit.jl)
 
 ---
 
@@ -41,6 +41,7 @@ config = create_shtnskit_config(
     mmax = 63,              # Maximum order (defaults to lmax)
     nlat = 96,              # Latitude grid points (≥ lmax + 2)
     nlon = 192,             # Longitude grid points (≥ 2*lmax + 1)
+    nr = 32,                # Radial grid points
     optimize_decomp = true  # Optimize MPI decomposition
 )
 ```
@@ -50,16 +51,16 @@ The configuration includes:
 - PencilArrays decomposition for MPI parallelization
 - Pre-computed FFT plans via PencilFFTs
 - Transpose plans for pencil reorientations
-- Scratch buffers for efficient memory reuse (v1.1.15)
+- Scratch buffers for efficient memory reuse
 
 ### Feature Flags
 
-GeoDynamo.jl exposes three feature flags that control v1.1.15 optimizations:
+GeoDynamo.jl uses three transform feature flags.
 
 | Flag | Default | Description |
 |:-----|:--------|:------------|
 | `SHTNSKIT_USE_DISTRIBUTED` | `true` | Use native `dist_analysis`/`dist_synthesis` for MPI |
-| `SHTNSKIT_USE_QST` | `true` | Use `SHqst_to_spat`/`spat_to_SHqst` for 3D vectors |
+| `SHTNSKIT_USE_QST` | `true` | Use `synthesis_qst`/`analysis_qst` for 3D vectors |
 | `SHTNSKIT_USE_SCRATCH_BUFFERS` | `true` | Pre-allocate scratch buffers |
 
 ### Checking Available Features
@@ -83,7 +84,7 @@ shtnskit_spectral_to_physical!(spectral_field, physical_field)
 # Physical → Spectral (analysis)
 shtnskit_physical_to_spectral!(physical_field, spectral_field)
 
-# In-place variants (v1.1.15) - reduced allocations
+# In-place variants - reduced allocations
 shtnskit_synthesis_inplace!(config, alm, f_out)
 shtnskit_analysis_inplace!(config, f, alm_out)
 ```
@@ -98,7 +99,7 @@ shtnskit_vector_synthesis!(toroidal, poloidal, vr, vtheta, vphi)
 shtnskit_vector_analysis!(vr, vtheta, vphi, toroidal, poloidal)
 ```
 
-### QST Vector Fields (v1.1.15)
+### QST Vector Fields
 
 For full 3D vector handling with radial component:
 
@@ -121,7 +122,7 @@ shtnskit_spatial_to_qst!(config, vr, vtheta, vphi, Qlm, Slm, Tlm)
 
 ## Energy & Power Spectra
 
-SHTnsKit v1.1.15 provides native energy spectrum computation:
+SHTnsKit computes energy spectra from spectral coefficients.
 
 ```julia
 # Scalar field energy spectrum by degree l
@@ -152,7 +153,7 @@ enstrophy = compute_enstrophy(config, Tlm)
 spectral_gradient!(config, Slm, grad_theta, grad_phi)
 ```
 
-Uses `SH_to_grad_spat` when available, with fallback to recurrence relations.
+The gradient uses SHTnsKit’s `synthesis_grad` on the unit sphere.
 
 ### Divergence and Vorticity
 
@@ -184,7 +185,7 @@ grad_mag = compute_horizontal_gradient_magnitude(config, alm)
 
 ## Field Rotations
 
-SHTnsKit v1.1.15 provides Wigner D-matrix rotations in spectral space:
+SHTnsKit uses Wigner D-matrices to rotate fields in spectral space.
 
 ### Basic Rotations
 
@@ -244,7 +245,7 @@ truncate_spectral_modes!(config, alm, lmax_new=31, mmax_new=31)
 ## Threading Control
 
 ```julia
-# Set number of threads for SHTnsKit transforms
+# Set FFTW threads before creating transform plans
 set_shtnskit_threads(4)
 ```
 

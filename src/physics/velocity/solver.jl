@@ -38,9 +38,9 @@ function finish_velocity_nonlinear!(
         velocity_fields, temperature_field, composition_field, params)
     # geometry-blind: the ball grid has no r=0 node (off-center grid)
     # Stage-4B momentum projections. Toroidal: r̂·∇× of momentum gives
-    # Ek(∂t − Δ_l)T = T_F — the raw toroidal sphtor scalar of the force is
+    # (M∂t − Ek·Δ_l)T = T_F — the raw toroidal sphtor scalar of the force is
     # exactly the RHS (structure unchanged). Poloidal: r̂·∇×∇× gives
-    # Ek(∂t − D_pol)W = N_W with W = D_pol·P and
+    # (M∂t − Ek·D_pol)W = N_W with W = D_pol·P and
     #   N_W = ∂_r(r·S_F) − Q_F
     # (λ/r² factors cancel in the W-equation; Q_F carries buoyancy — the
     # radial force component the legacy path silently discarded).
@@ -182,7 +182,8 @@ function apply_velocity_toroidal_implicit_update!(state::SolverState{
             velocity.prev_nl_toroidal,
             dt,
             matrices;
-            mass_coeff = E,
+            previous_dt = state.runtime.timestep_state.previous_dt,
+            mass_coeff = velocity_mass(state.parameters),
             work = radial_work
         )
         solver_solve_velocity_implicit_step!(
@@ -224,7 +225,7 @@ function apply_velocity_toroidal_implicit_update!(state::SolverState{
             dt;
             m = _timestepper_krylov_dimension(timestepper, state.parameters),
             tol = _timestepper_krylov_tolerance(timestepper, state.parameters),
-            mass_coeff = E,
+            mass_coeff = velocity_mass(state.parameters),
             bc_spec = bc_spec,
             krylov_work = radial_work
         )
@@ -260,7 +261,7 @@ function apply_velocity_poloidal_no_penetration!(
     params = state.parameters
     runtime = state.runtime
     theta = _timestepper_implicit_theta(params.timestepper, params)
-    effective_diffusivity = one(params.Ek)
+    effective_diffusivity = params.Pm
     influence = get_solver_erk2_influence_matrices!(
         state.timestep_caches,
         :velocity_poloidal,
@@ -286,15 +287,15 @@ function apply_velocity_poloidal_implicit_update!(state::SolverState{
     runtime = state.runtime
     timestepper = state.parameters.timestepper
     dt = state.parameters.timestep
-    E = state.parameters.Ek
     velocity_bc = _velocity_bc_code(state.parameters.velocity_bcs)
 
     if timestepper isa CNAB2
         # Stage-4B pressure-free double-curl form (W-split):
-        #   W := D_pol·P;  Ek(∂t − D_pol)W = N_W (AB2 on nl_poloidal = N_W);
+        #   W := D_pol·P;  (M∂t − Ek·D_pol)W = N_W (AB2 on nl_poloidal = N_W);
         #   D_pol·P⁺ = W⁺ with P=0 walls; no-slip P′=0 via influence corrections.
         split = _get_or_build_poloidal_split!(state, velocity_bc)
-        _apply_poloidal_wsplit_cnab2!(velocity, split, runtime.outer_core_domain, dt)
+        _apply_poloidal_wsplit_cnab2!(velocity, split, runtime.outer_core_domain, dt,
+            runtime.timestep_state.previous_dt)
     else
         # Stage-4B: nl_poloidal carries the W-equation RHS (N_W); the exponential
         # (ERK2/EAB2) and theta-method poloidal paths are gated until ported to
@@ -336,6 +337,7 @@ function _get_or_build_poloidal_split!(state::SolverState{T, <:AbstractArchitect
         state.parameters.Ek,
         dt;
         velocity_bc_code = velocity_bc,
+        mass_coeff = velocity_mass(state.parameters),
         theta = theta,
         ball = state.parameters.geometry === :ball,
         T = T)
@@ -345,7 +347,7 @@ end
 
 # One CNAB2 step of the W-split per (l,m) mode (r-local layout).
 function _apply_poloidal_wsplit_cnab2!(velocity, split::PoloidalSplitMatrices{T},
-        domain, dt::Float64) where {T}
+        domain, dt::Float64, previous_dt::Float64 = dt) where {T}
     cfg = velocity.poloidal.config
     nr = domain.N
     r_range = local_range(velocity.poloidal.pencil, 3)
@@ -353,6 +355,7 @@ function _apply_poloidal_wsplit_cnab2!(velocity, split::PoloidalSplitMatrices{T}
         "poloidal W-split requires the radial axis fully local " *
         "(got $(length(r_range)) of $nr levels); r-distributed support is a follow-up")
 
+    current_weight, previous_weight = ab2_weights(T, dt, previous_dt)
     inv_dt = T(split.mass_coeff / dt)
     one_m_theta = T(1.0 - split.theta)
 
@@ -393,8 +396,8 @@ function _apply_poloidal_wsplit_cnab2!(velocity, split::PoloidalSplitMatrices{T}
             mul!(LW, split.w_linear[idx], W)      # Ek·D_pol·W
             for r_idx in 1:nr
                 rhs[r_idx] = inv_dt * W[r_idx] + one_m_theta * LW[r_idx] +
-                             T(1.5) * local_spectral_value(n_arr, slot, r_idx) -
-                             T(0.5) * local_spectral_value(pn_arr, slot, r_idx)
+                             current_weight * local_spectral_value(n_arr, slot, r_idx) -
+                             previous_weight * local_spectral_value(pn_arr, slot, r_idx)
             end
             solve_banded!(Wp, split.w_factor[idx], rhs)
 
@@ -444,16 +447,16 @@ end
 
 # ============================================================================
 # Stage-4B ERK2 W-split support (see docs/superpowers/plans/2026-06-11-erk2-
-# wsplit-port.md). The ERK2 stage machinery advances V := Ek·W = Ek·D_pol·P
-# (so ∂t V = D_pol·V + N_W with the cache built on D_pol, diffusivity 1, and
+# wsplit-port.md). The ERK2 stage machinery advances V := M·W = M·D_pol·P
+# (so ∂t V = Pm·D_pol·V + N_W with the cache built on D_pol, diffusivity Pm, and
 # nl_poloidal unscaled). P is recovered from V with Dirichlet walls plus
 # influence corrections whose Green responses are the φ1 columns:
 # g_i = c·φ1(cA)·e_i (c = dt/2 at the stage, dt at the finalize).
 # ============================================================================
 
-# V := Ek·D_pol·P written into velocity.work_pol (the V host during the step).
+# V := M·D_pol·P written into velocity.work_pol (the V host during the step).
 function _erk2_poloidal_to_V!(velocity, split::PoloidalSplitMatrices{T},
-        Ek::Float64) where {T}
+        mass_coeff::Float64) where {T}
     cfg = velocity.poloidal.config
     nr = length(split.d1_row_inner)
     P, W = split.work[1], split.work[2]
@@ -477,7 +480,7 @@ function _erk2_poloidal_to_V!(velocity, split::PoloidalSplitMatrices{T},
             end
             mul!(W, split.dpol_op[idx], P)
             for r_idx in 1:nr
-                set_local_spectral_value!(v_arr, slot, r_idx, T(Ek) * W[r_idx])
+                set_local_spectral_value!(v_arr, slot, r_idx, T(mass_coeff) * W[r_idx])
             end
         end
     end
@@ -521,7 +524,7 @@ function _get_or_build_erk2_poloidal_green!(caches::TimestepCaches{T},
              influence_full[cidx], det_full),
         )
             # Green responses through the SAME recovery (R zeroes the walls).
-            # Ball: row 1 applies ρ to the RAW g columns (no Ek factor) —
+            # Ball: row 1 applies ρ to the RAW g columns (no mass factor) —
             # the same aᵢ multiplies both gᵢ (row 1) and hᵢ (output).
             @inbounds for r_idx in 1:nr
                 g[r_idx] = c * phi[r_idx, 1]
@@ -565,10 +568,10 @@ end
 # Ball: the output is P = Pt + Σaᵢhᵢ with hᵢ = p_factor⁻¹R(gᵢ), so the
 # implied recovery RHS is Wv + Σaᵢgᵢ. Row 1 enforces the W-regularity
 # Robin functional on that composed object: ρ₁ on Wv, M[1,i] on the RAW
-# gᵢ — no Ek factor (verified: residual on the corrected field is 0 to
-# machine precision; an invEk here leaves (1−Ek)·ρ₁ uncorrected).
+# gᵢ — no mass factor (verified: residual on the corrected field is 0 to
+# machine precision; an inverse mass here leaves (1−M)·ρ₁ uncorrected).
 function _erk2_poloidal_recover!(velocity, split::PoloidalSplitMatrices{T},
-        green::ERK2PoloidalGreenCache{T}, cache_lookup, Ek::Float64,
+        green::ERK2PoloidalGreenCache{T}, cache_lookup, mass_coeff::Float64,
         half::Bool) where {T}
     cfg = velocity.poloidal.config
     nr = length(split.d1_row_inner)
@@ -577,7 +580,7 @@ function _erk2_poloidal_recover!(velocity, split::PoloidalSplitMatrices{T},
     Ms = half ? green.influence_half : green.influence_full
     dets = half ? green.det_half : green.det_full
     Wv, Pt = split.work[1], split.work[2]
-    invEk = 1.0 / Ek
+    inv_mass = 1.0 / mass_coeff
     pol_bv_real = velocity.poloidal.boundary_values
     pol_bv_imag = velocity.poloidal.boundary_values_imag
     for (pol_bv, p_arr, v_arr) in (
@@ -600,7 +603,7 @@ function _erk2_poloidal_recover!(velocity, split::PoloidalSplitMatrices{T},
             cidx = get(cache_lookup, l, 0)
             cidx == 0 && error("missing ERK2 cache entry for l=$l in poloidal recovery")
             for r_idx in 1:nr
-                Wv[r_idx] = invEk * local_spectral_value(v_arr, slot, r_idx)
+                Wv[r_idx] = inv_mass * local_spectral_value(v_arr, slot, r_idx)
             end
             # Ball: inner W-regularity residual, read off Wv BEFORE the
             # wall-zeroing below consumes it.

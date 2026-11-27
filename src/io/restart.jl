@@ -128,11 +128,15 @@ function write_restart!(fields::Dict{String, Any}, tracker::TimeTracker,
         radius_ratio::Float64 = 0.35,
         radial_grid::Union{AbstractVector{<:Real}, Nothing} = nothing,
         did_output::Bool = false)
+    config = with_output_precision(config, Float64; output_space = MIXED_FIELDS)
     comm = output_comm()
     rank = MPI.Comm_rank(comm)
     current_time = metadata["current_time"]
     current_step = metadata["current_step"]
 
+    _on_output_root(comm) do
+        mkpath(config.output_dir)
+    end
     restart_number = tracker.restart_count + 1
     persisted_output_count = _persisted_output_count(tracker, did_output, config, geometry)
     persisted_last_output_time = did_output ? current_time : tracker.last_output_time
@@ -158,7 +162,18 @@ function write_restart!(fields::Dict{String, Any}, tracker::TimeTracker,
     try
         setup_dimensions!(ds, field_info, config)
         available_fields = collect(keys(fields))
-        setup_variables!(ds, field_info, config, available_fields)
+        if haskey(fields, "r_inner")
+            defDim(ds, "r_inner", length(fields["r_inner"]))
+            defVar(ds, "r_inner", Float64, ("r_inner",))
+        end
+        setup_variables!(ds, field_info, config, available_fields; spectral_components = RESTART_SPECTRA)
+        for key in ("temperature_sources", "composition_sources")
+            haskey(fields, key) && defVar(ds, key, Float64, ("r",))
+        end
+        if haskey(fields, "needs_ab2_bootstrap")
+            ds.attrib["needs_ab2_bootstrap"] = Int32(fields["needs_ab2_bootstrap"])
+            ds.attrib["last_timestep"] = fields["last_timestep"]
+        end
 
         # Additional restart variables (scalar, written by rank 0)
         defDim(ds, "scalar", 1)
@@ -169,11 +184,14 @@ function write_restart!(fields::Dict{String, Any}, tracker::TimeTracker,
 
         # Write data
         write_coordinate_data!(ds, field_info, config)
-        write_field_data!(ds, fields, config, field_info)
+        write_field_data!(ds, fields, config, field_info; spectral_components = RESTART_SPECTRA)
         write_time_data!(ds, current_time, current_step, config)
 
         # Restart-specific data (rank 0 only)
         if rank == 0
+            for key in ("temperature_sources", "composition_sources", "r_inner")
+                haskey(fields, key) && (ds[key][:] = fields[key])
+            end
             ds["last_output_time"][1] = config.output_precision(persisted_last_output_time)
             ds["output_count"][1] = Int32(persisted_output_count)
             ds["restart_count"][1] = Int32(restart_number)
@@ -303,9 +321,14 @@ function _load_restart_file(filepath::String, tracker::TimeTracker, config::Outp
             end
         end
 
-        for component in ["velocity_toroidal", "velocity_poloidal",
-            "magnetic_toroidal", "magnetic_poloidal",
-            "temperature_spectral", "composition_spectral"]
+        if haskey(ds.attrib, "needs_ab2_bootstrap")
+            restart_data["needs_ab2_bootstrap"] = !iszero(ds.attrib["needs_ab2_bootstrap"])
+            restart_data["last_timestep"] = Float64(ds.attrib["last_timestep"])
+        end
+        for key in ("temperature_sources", "composition_sources", "r_inner")
+            haskey(ds, key) && (restart_data[key] = Array(ds[key][:]))
+        end
+        for component in RESTART_SPECTRA
             real_name = "$(component)_real"
             imag_name = "$(component)_imag"
 
@@ -313,7 +336,8 @@ function _load_restart_file(filepath::String, tracker::TimeTracker, config::Outp
                 if pencils !== nothing
                     if shtns_config !== nothing
                         mode_indices = local_spectral_mode_indices(shtns_config)
-                        r_range = range_local(shtns_config.pencils.spec, 3)
+                        r_range = component in INNER_CORE_SPECTRA ? axes(ds[real_name], 2) :
+                                  range_local(shtns_config.pencils.spec, 3)
                         real_slice = read_local_spectral_coefficients(ds[real_name], mode_indices, r_range)
                         imag_slice = read_local_spectral_coefficients(ds[imag_name], mode_indices, r_range)
                         real_data,
@@ -324,6 +348,7 @@ function _load_restart_file(filepath::String, tracker::TimeTracker, config::Outp
                         )
                     else
                         lm_range, r_range = _legacy_linear_spectral_io_ranges(pencils)
+                        component in INNER_CORE_SPECTRA && (r_range = axes(ds[real_name], 2))
                         real_slice = Array(ds[real_name][lm_range, r_range])
                         imag_slice = Array(ds[imag_name][lm_range, r_range])
                         restart_data[component] = Dict(

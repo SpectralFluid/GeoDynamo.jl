@@ -31,7 +31,7 @@ using Printf
 try
     using Plots
 catch
-    @error "Plots.jl not found. Install with: julia --project=. -e 'using Pkg; Pkg.add("Plots")'"
+    @error "Install Plots.jl in the active project to run this script."
     exit(1)
 end
 
@@ -93,7 +93,7 @@ function synthesize_velocity(cfg, lvals, mvals, vtor_r, vtor_i, vpol_r, vpol_i, 
                 S[l+1,m+1] = complex(vpol_r[i,k], vpol_i[i,k])
             end
         end
-        vt[:,:,k], vp[:,:,k] = SHsphtor_to_spat(cfg, S, T; real_output=true)
+        vt[:,:,k], vp[:,:,k] = synthesis_sphtor(cfg, S, T; real_output=true)
         rr = (rvec === nothing) ? 1.0 : rvec[k]
         if rr > eps()
             Q = zeros(ComplexF64, lmax+1, mmax+1)

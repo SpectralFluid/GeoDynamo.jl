@@ -30,6 +30,9 @@ end
     SS = GeoDynamo.SphericalShellGrid
     SB = GeoDynamo.SphericalBallGrid
     cpu = GeoDynamo.CPU()
+    params = GeoDynamo.SolverParameters(lmax=64, mmax=64)
+    @test 2params.nlat-1 >= 3params.lmax
+    @test params.nlon > 3params.mmax
 
     @testset "SphericalShellGrid rejects invalid spectral/radial configs" begin
         # lmax must be >= 1

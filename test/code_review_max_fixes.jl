@@ -271,8 +271,9 @@ const CRM_WRITERS_SRC = read(joinpath(CRM_ROOT, "src", "api", "output_writers.jl
         @test GeoDynamo._collective_wtime(sim) ≈ 5.0 atol = 1.0
 
         # No rank may derive a schedule- or stop-decision from a bare local clock.
-        @test _crm_occ("_collective_wtime(sim)", CRM_CALLBACKS_SRC)
-        @test _crm_occ("_collective_wtime(sim)", CRM_WRITERS_SRC)
+        @test _crm_occ("_run_callbacks!(sim, ctx)", CRM_SIMULATION_SRC)
+        @test _crm_occ("_run_output_writers!(sim, ctx)", CRM_SIMULATION_SRC)
+        @test GeoDynamo._schedule_context(sim).wtime ≈ 5.0 atol = 1.0
         @test _crm_occ("_collective_wtime(sim)", CRM_SIMULATION_SRC)
         @test !_crm_occ("wtime = sim._wall_start > 0.0 ? time() - sim._wall_start : 0.0",
             CRM_CALLBACKS_SRC)

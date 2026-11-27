@@ -87,7 +87,7 @@
 # ================================================================================
 
 using PencilArrays
-using SHTnsKit
+import SHTnsKit
 using LinearAlgebra
 using SparseArrays
 
@@ -1640,3 +1640,36 @@ end
 # ================================================================================
 
 # get_comm() function provided by parallel/mpi.jl - removed duplicate
+
+
+# Angular Parseval integral for a solenoidal vector in the solver's convention.
+# Storage pencils own whole radial profiles, including on an r-distributed grid.
+function _toroidal_poloidal_energy(toroidal, poloidal, domain)
+    cfg = toroidal.config
+    nr = domain.N
+    size(toroidal.data_real, 3) == size(poloidal.data_real, 3) == nr ||
+        throw(DimensionMismatch("Vector potentials must span all $nr radial nodes"))
+    D1 = BandedMatrix{Float64}(domain.dr_matrices[1], domain_bandwidth(domain), nr)
+    derivative = zeros(Float64, nr)
+    energy = 0.0
+    for (part, tor, pol) in ((:real, parent(toroidal.data_real), parent(poloidal.data_real)),
+                            (:imag, parent(toroidal.data_imag), parent(poloidal.data_imag)))
+        for lm in local_spectral_mode_indices(cfg)
+            l = cfg.l_values[lm]
+            m = cfg.m_values[lm]
+            (l == 0 || (m == 0 && part === :imag)) && continue
+            λ = l * (l + 1)
+            multiplicity = iszero(m) ? 1 : 2
+            slot = local_spectral_storage_slot(cfg, lm)
+            P = view(pol, slot, :)
+            T = view(tor, slot, :)
+            mul!(derivative, D1, P)
+            @inbounds for k in 1:nr
+                r = domain.r[k, 4]
+                energy += multiplicity * domain.integration_weights[k] * λ *
+                    (abs2(r * T[k]) + abs2(derivative[k]) + λ * abs2(P[k] / r))
+            end
+        end
+    end
+    return 0.5 * MPI.Allreduce(energy, MPI.SUM, get_comm())
+end

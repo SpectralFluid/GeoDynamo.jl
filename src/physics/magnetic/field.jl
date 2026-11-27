@@ -56,7 +56,7 @@
 # The induction term ∇×(u×B) is computed in three steps:
 #
 # Step 1: Compute u×B in PHYSICAL space (point-wise cross product)
-#         This is done in compute_velocity_cross_magnetic!()
+#         This is done in solver_compute_velocity_cross_magnetic!()
 #
 # Step 2: Transform u×B to SPECTRAL space (SHTns vector analysis)
 #         This gives (u×B)_toroidal and (u×B)_poloidal coefficients
@@ -304,7 +304,13 @@ function compute_magnetic_nonlinear!(ℬ::SHTnsMagneticFields{T},
 
     # Step 4: Compute induction equation: ∂B/∂t = ∇ × (u × B) + η∇²B
     if 𝒰 !== nothing
+        𝒰 isa SHTnsVelocityFields && refresh_velocity_physical_fields!(𝒰, outer_core_domain)
         compute_induction_term!(ℬ, 𝒰; geometry)
+    else
+        for f in (ℬ.nl_toroidal, ℬ.nl_poloidal)
+            fill!(f.data_real, zero(T))
+            fill!(f.data_imag, zero(T))
+        end
     end
 
     # Step 5: Inner core rotation effects
@@ -326,11 +332,9 @@ end
                            src_tor_r, src_tor_i, src_pol_r, src_pol_i,
                            l_factors, d1_matrix, d²_matrix, domain, config, T)
 
-Shared spectral curl for toroidal-poloidal fields:
-    (∇×V)_tor = [l(l+1)/r² - d²/dr² - 2/r d/dr] V_pol
-    (∇×V)_pol = -l(l+1)/r² V_tor
-
-Used by both current density (j = ∇×B) and induction curl (∇×(u×B)).
+Curl a solenoidal field in the stored-potential convention. Per degree,
+the toroidal output is (P″ − l(l+1)P/r²)/r and the poloidal output is −rT.
+The induction EMF has a separate radial component and uses Q, S and T.
 """
 function _spectral_curl_torpol!(
         dst_tor_r, dst_tor_i, dst_pol_r, dst_pol_i,
@@ -356,8 +360,7 @@ function _spectral_curl_torpol!(
 
     # Curl is evaluated mode-by-mode: gather one poloidal radial profile,
     # differentiate it, and combine it with the toroidal coefficient at that
-    # same mode. That shared kernel is reused for both current density and the
-    # curl of the induction term.
+    # same mode to obtain the curl of the solenoidal magnetic field.
     for lm_idx in lm_range
         if lm_idx > length(l_factors)
             continue
@@ -444,74 +447,7 @@ end
 # ================================================================================
 
 function compute_induction_term!(ℬ::SHTnsMagneticFields{T}, 𝒰; geometry::Symbol) where {T}
-    # =========================================================================
-    # Compute ∇×(u×B) for the induction equation in three steps
-    # =========================================================================
-
-    # Step 1: Compute u×B in PHYSICAL space
-    # -------------------------------------
-    # Cross product is simple point-wise operation in physical space:
-    #   (u×B)_r = uθ Bφ - uφ Bθ
-    #   (u×B)_θ = uφ Bᵣ - uᵣ Bφ
-    #   (u×B)_φ = uᵣ Bθ - uθ Bᵣ
-    compute_velocity_cross_magnetic!(ℬ, 𝒰)
-
-    # Step 2: Transform u×B to SPECTRAL space
-    # ----------------------------------------
-    # SHTns vector analysis decomposes the physical cross product into
-    # toroidal/poloidal coefficients so the curl operator can be applied with
-    # the same spectral machinery used elsewhere.
-    # (geometry-blind since the ball grid has no r=0 node — off-center grid)
-    shtnskit_vector_analysis!(ℬ.induction_physical,
-        ℬ.work_tor, ℬ.work_pol)
-
-    # Step 3: Compute ∇×(u×B) in SPECTRAL space
-    # ------------------------------------------
-    # Uses the spectral curl operator for toroidal-poloidal decomposition
-    compute_curl_of_induction!(ℬ)
-end
-
-function compute_velocity_cross_magnetic!(ℬ::SHTnsMagneticFields{T}, 𝒰) where {T}
-    # Compute u × B in physical space with enhanced memory access
-
-    # Get local data views
-    uᵣ = parent(𝒰.velocity.r_component.data)
-    uθ = parent(𝒰.velocity.θ_component.data)
-    uφ = parent(𝒰.velocity.φ_component.data)
-
-    Bᵣ = parent(ℬ.magnetic.r_component.data)
-    Bθ = parent(ℬ.magnetic.θ_component.data)
-    Bφ = parent(ℬ.magnetic.φ_component.data)
-
-    # Output: u × B
-    uBᵣ = parent(ℬ.induction_physical.r_component.data)
-    uBθ = parent(ℬ.induction_physical.θ_component.data)
-    uBφ = parent(ℬ.induction_physical.φ_component.data)
-
-    # Get configuration for enhanced access patterns
-    config = ℬ.magnetic.r_component.config
-
-    # Compute cross product with vectorization
-    # All physical-space arrays share the same pencil layout and must be equal in size
-    @assert length(uᵣ) == length(Bᵣ) "Velocity and magnetic field arrays must have the same size"
-    @inbounds @simd for idx in eachindex(uᵣ)
-        # u × B = (uθ Bφ - uφ Bθ, uφ Bᵣ - uᵣ Bφ, uᵣ Bθ - uθ Bᵣ)
-        uBᵣ[idx] = uθ[idx] * Bφ[idx] - uφ[idx] * Bθ[idx]
-        uBθ[idx] = uφ[idx] * Bᵣ[idx] - uᵣ[idx] * Bφ[idx]
-        uBφ[idx] = uᵣ[idx] * Bθ[idx] - uθ[idx] * Bᵣ[idx]
-    end
-end
-
-function compute_curl_of_induction!(ℬ::SHTnsMagneticFields{T}) where {T}
-    # ∇ × (u × B): source is work arrays, destination is NL arrays
-    _spectral_curl_torpol!(
-        parent(ℬ.nl_toroidal.data_real), parent(ℬ.nl_toroidal.data_imag),
-        parent(ℬ.nl_poloidal.data_real), parent(ℬ.nl_poloidal.data_imag),
-        parent(ℬ.work_tor.data_real), parent(ℬ.work_tor.data_imag),
-        parent(ℬ.work_pol.data_real), parent(ℬ.work_pol.data_imag),
-        ℬ.l_factors, ℬ.∂r, ℬ.∂²r, ℬ.outer_domain, ℬ.toroidal.config, T;
-        _work = ℬ.curl_work
-    )
+    apply_induction_nonlinear!(ℬ, 𝒰)
 end
 
 # ========================================================
@@ -603,56 +539,8 @@ end
 Compute the global magnetic energy from the spectral toroidal-poloidal
 representation.
 """
-function compute_magnetic_energy(ℬ::SHTnsMagneticFields{T}, domain::RadialDomain) where {T}
-    # Compute magnetic energy in spectral space
-
-    tor_real = parent(ℬ.toroidal.data_real)
-    tor_imag = parent(ℬ.toroidal.data_imag)
-    pol_real = parent(ℬ.poloidal.data_real)
-    pol_imag = parent(ℬ.poloidal.data_imag)
-
-    local_energy = zero(Float64)
-
-    # Get local ranges using config-aware pencil topology
-    # CRITICAL: Both lm_range and r_range must come from the SAME pencil (spec)
-    # since spectral field data is distributed using pencils.spec
-    config = ℬ.toroidal.config
-    lm_range = local_spectral_mode_indices(config)
-    r_range = range_local(config.pencils.spec, 3)
-
-    @inbounds for lm_idx in lm_range
-        if lm_idx <= ℬ.toroidal.nlm
-            slot = local_spectral_storage_slot(config, lm_idx)
-            slot === nothing && continue
-            l_factor = ℬ.l_factors[lm_idx]
-
-            # Spectral magnetic energy weight: l(l+1) for toroidal-poloidal decomposition.
-            # Parseval factor: m>0 coefficients carry double the energy of m=0 (the
-            # -m conjugate partner is not stored in the m>=0-only real-field layout).
-            mweight = (config.m_values[lm_idx] == 0) ? 1.0 : 2.0
-            weight = Float64(l_factor) * mweight
-
-            @simd for r_idx in r_range
-                local_r = r_idx - first(r_range) + 1
-                if local_r <= size(tor_real, 3)
-                    # Include radial weight for spherical volume integration
-                    r = domain.r[r_idx, 4]
-                    r_weight = r^2 * domain.integration_weights[r_idx]
-
-                    local_energy += weight * r_weight *
-                                    (
-                                        local_spectral_value(tor_real, slot, local_r)^2 +
-                                        local_spectral_value(tor_imag, slot, local_r)^2 +
-                                        local_spectral_value(pol_real, slot, local_r)^2 +
-                                        local_spectral_value(pol_imag, slot, local_r)^2
-                                    )
-                end
-            end
-        end
-    end
-
-    # Global sum across all processes
-    return 0.5 * Allreduce(local_energy, MPI.SUM, get_comm())
+function compute_magnetic_energy(ℬ::SHTnsMagneticFields, domain::RadialDomain)
+    return _toroidal_poloidal_energy(ℬ.toroidal, ℬ.poloidal, domain)
 end
 
 """

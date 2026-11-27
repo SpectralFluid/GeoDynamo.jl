@@ -34,7 +34,7 @@ matching the CPU accumulation order `thermal → compositional → Lorentz`:
 - **Compositional buoyancy:** supply `C_phys` and `comp_factor` (e.g. `(Pm/Sc)·Ra_C`).
   Adds `comp_factor·r·C_phys` to the radial component.
 - **Lorentz force:** supply `J_r/J_θ/J_φ` (current density) and `B_r/B_θ/B_φ` (magnetic
-  field) in physical space, plus `lorentz_coeff` (e.g. `1/Pm`).  Adds
+  field) in physical space, plus `lorentz_coeff` (one in Elsasser units).  Adds
   `lorentz_coeff·(J×B)` to all three components.
 
 With no keywords (the defaults), the function is exactly the Phase-5g velocity-only path.

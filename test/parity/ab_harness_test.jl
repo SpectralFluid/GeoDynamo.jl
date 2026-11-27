@@ -11,25 +11,17 @@ using .ParityDigest
 using .ParityFixtures
 using .ParityAB
 
-"""
-    _count_test_failures(ts) -> Int
-
-Recursively count `Test.Fail`/`Test.Error` results inside a `Test.AbstractTestSet`,
-descending into nested testsets. `assert_ab_parity` nests one `@testset` per case,
-so a probe testset's direct `.results` holds child testsets, not bare `Test.Fail`
-entries — a non-recursive count would silently read 0 regardless of what happened
-inside.
-"""
-function _count_test_failures(ts::Test.AbstractTestSet)
-    n = 0
-    for r in ts.results
-        if r isa Test.Fail || r isa Test.Error
-            n += 1
-        elseif r isa Test.AbstractTestSet
-            n += _count_test_failures(r)
-        end
-    end
-    return n
+# Nested parity cases inherit this testset type. Collect their results so the
+# enclosing test can check the expected failures and surface unexpected errors.
+struct ParityProbe <: Test.AbstractTestSet
+    results::Vector{Test.Result}
+end
+ParityProbe(::AbstractString) = ParityProbe(Test.Result[])
+Test.record(ts::ParityProbe, result::Test.Result) = push!(ts.results, result)
+function Test.finish(ts::ParityProbe)
+    outer = Test.get_testset()
+    outer isa ParityProbe && append!(outer.results, ts.results)
+    return ts
 end
 
 @testset "A/B harness" begin
@@ -60,16 +52,11 @@ end
         build_a(case) = ParityFixtures.build_state(case; seed = 11)
         build_b(case) = ParityFixtures.build_state(case; seed = 12)
 
-        ts = Test.DefaultTestSet("probe")
-        Test.push_testset(ts)
-        try
+        ts = @testset ParityProbe "probe" begin
             ParityAB.assert_ab_parity(build_a, build_b; cases = cases)
-        finally
-            Test.pop_testset()
         end
-
-        nfail = _count_test_failures(ts)
-        @test nfail > 0
+        @test count(r -> r isa Test.Fail, ts.results) == length(cases)
+        @test !any(r -> r isa Test.Error, ts.results)
     end
 
     @testset "a custom step function is actually used, not silently ignored" begin

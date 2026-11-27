@@ -218,6 +218,12 @@ end
 
             dev(x) = GeoDynamo.on_architecture(GPU(), x)
             gtor = _vt_to_gpu(tor, cfgv, GPU()); gpol = _vt_to_gpu(pol, cfgv, GPU())
+            s = complex.(gpol.data_real[:, :, 1], gpol.data_imag[:, :, 1])
+            t = complex.(gtor.data_real[:, :, 1], gtor.data_imag[:, :, 1])
+            tangential = GeoDynamo._vector_synth_sphtor(cfgv.sht_config, s, t)
+            @test all(a -> a isa CUDA.CuArray, tangential)
+            recovered = GeoDynamo._vector_anal_sphtor(cfgv.sht_config, tangential...)
+            @test all(a -> a isa CUDA.CuArray, recovered)
             gvr, gvθ, gvφ = mkphys(GPU())
             GeoDynamo.gpu_vector_spectral_to_physical!(gvr, gvθ, gvφ, gtor, gpol, cfgv,
                 dev(lfacv), dev(rscale), dev(Matrix(D1.data)), dev(rinv), bw)

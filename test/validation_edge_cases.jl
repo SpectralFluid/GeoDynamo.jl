@@ -17,12 +17,16 @@ using Test
         @test any(contains(e, "mmax") for e in errors)
     end
 
-    @testset "Aliasing warning for nlat below 2*lmax" begin
-        # nlat in [lmax+1, 2*lmax) is transform-valid but aliased -> warning only.
+    @testset "Quadratic aliasing warnings" begin
+        # The linear transform fits on both grids, but only the second integrates quadratic products.
         params = GeoDynamo.SolverParameters(lmax = 32, nlat = 40)
         _, errors, warnings = GeoDynamo.validate_parameters(params; strict = false)
         @test isempty(errors)
         @test any(contains(w, "aliasing") for w in warnings)
+        safe = GeoDynamo.SolverParameters(lmax=32, nlat=49, nlon=97)
+        @test !any(contains(w, "aliasing") for w in last(GeoDynamo.validate_parameters(safe; strict=false)))
+        unsafe = GeoDynamo.SolverParameters(lmax=32, nlat=49, nlon=96)
+        @test any(contains(w, "longitude") for w in last(GeoDynamo.validate_parameters(unsafe; strict=false)))
     end
 
     @testset "nlon below Nyquist is invalid" begin

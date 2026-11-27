@@ -92,7 +92,7 @@ function _apply_scalar_implicit_update!(
         state::SolverState{T, <:AbstractArchitecture},
         𝔽,
         key::Symbol,
-        diffusivity::T,
+        diffusivity::Float64,
         bc_code::Int,
         solve_step!::G,
         etd_entry::Union{EAB2CacheEntry{T}, Nothing},
@@ -116,6 +116,7 @@ function _apply_scalar_implicit_update!(
             𝔽.prev_nonlinear,
             dt,
             matrices;
+            previous_dt = state.runtime.timestep_state.previous_dt,
             work = radial_work,
         )
         solve_step!(

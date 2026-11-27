@@ -185,8 +185,8 @@ function synthesize_vector_field_spectral(tor_r::AbstractMatrix, tor_i::Abstract
         end
 
         # Synthesize tangential components (θ, φ) using SHTnsKit
-        # SHsphtor_to_spat computes the solenoidal vector field from T,S scalars
-        vθ_slice, vφ_slice = SHTnsKit.SHsphtor_to_spat(cfg, Pol, Tor; real_output=true)
+        # synthesis_sphtor computes the solenoidal vector field from T,S scalars
+        vθ_slice, vφ_slice = SHTnsKit.synthesis_sphtor(cfg, Pol, Tor; real_output=true)
         v_theta[k, :, :] = vθ_slice
         v_phi[k, :, :] = vφ_slice
 

@@ -34,6 +34,8 @@
 #   julia --project=. scripts/plot_m0_from_torpol.jl out.nc velocity toroidal --no-norm
 
 using NCDatasets
+using Statistics: mean
+import SHTnsKit
 
 mutable struct Opts
     cmap::Union{Nothing,Symbol}
@@ -299,9 +301,8 @@ function shtns_vector_m0_tangential(theta::AbstractVector, phi::AbstractVector,
                                     lvals::AbstractVector{<:Integer}, mvals::AbstractVector{<:Integer},
                                     pol_real::AbstractMatrix, pol_imag::AbstractMatrix,
                                     tor_real::AbstractMatrix, tor_imag::AbstractMatrix)
-    @eval using SHTnsKit
     nlat = length(theta); nlon = length(phi); nr = size(pol_real, 2)
-    lmax = maximum(lvals); mmax = maximum(mvals)
+    lmax = Int(maximum(lvals)); mmax = Int(maximum(mvals))
     # Build SHTnsKit config with orthonormal norm to match our Y_lm
     sht = SHTnsKit.create_gauss_config(lmax, nlat; mmax=mmax, nlon=nlon, norm=:orthonormal)
     SHTnsKit.prepare_plm_tables!(sht)
@@ -319,7 +320,7 @@ function shtns_vector_m0_tangential(theta::AbstractVector, phi::AbstractVector,
             Pol[l+1, 1] = complex(pol_real[i, j], pol_imag[i, j])
             Tor[l+1, 1] = complex(tor_real[i, j], tor_imag[i, j])
         end
-        vt, vp = SHTnsKit.SHsphtor_to_spat(sht, Pol, Tor; real_output=true)
+        vt, vp = SHTnsKit.synthesis_sphtor(sht, Pol, Tor; real_output=true)
         # Average over phi to get m=0 slice (should be phi-independent already)
         uθ_m0[:, j] .= sum(vt; dims=2)[:,1] ./ nlon
         uφ_m0[:, j] .= sum(vp; dims=2)[:,1] ./ nlon
@@ -331,9 +332,8 @@ end
 function shtns_vector_ur_m0(theta::AbstractVector, phi::AbstractVector, r::AbstractVector,
                             lvals::AbstractVector{<:Integer}, mvals::AbstractVector{<:Integer},
                             pol_real::AbstractMatrix, pol_imag::AbstractMatrix)
-    @eval using SHTnsKit
     nlat = length(theta); nlon = length(phi); nr = size(pol_real, 2)
-    lmax = maximum(lvals); mmax = maximum(mvals)
+    lmax = Int(maximum(lvals)); mmax = Int(maximum(mvals))
     sht = SHTnsKit.create_gauss_config(lmax, nlat; mmax=mmax, nlon=nlon, norm=:orthonormal)
     SHTnsKit.prepare_plm_tables!(sht)
     idxs = findall(==(0), mvals)
@@ -356,9 +356,8 @@ end
 function shtns_scalar_m0(theta::AbstractVector, phi::AbstractVector,
                          lvals::AbstractVector{<:Integer}, mvals::AbstractVector{<:Integer},
                          sca_real::AbstractMatrix, sca_imag::AbstractMatrix)
-    @eval using SHTnsKit
     nlat = length(theta); nlon = length(phi); nr = size(sca_real, 2)
-    lmax = maximum(lvals); mmax = maximum(mvals)
+    lmax = Int(maximum(lvals)); mmax = Int(maximum(mvals))
     sht = SHTnsKit.create_gauss_config(lmax, nlat; mmax=mmax, nlon=nlon, norm=:orthonormal)
     SHTnsKit.prepare_plm_tables!(sht)
     idxs = findall(==(0), mvals)
@@ -376,7 +375,12 @@ function shtns_scalar_m0(theta::AbstractVector, phi::AbstractVector,
 end
 
 function main()
-    path, family, which, opts = parse_args()
+    args = parse_args()
+    ensure_backend()
+    return Base.invokelatest(plot_m0, args...)
+end
+
+function plot_m0(path, family, which, opts)
     # Try spectral path first; fall back to physical scalars for temperature/composition
     data = nothing
     try
@@ -402,14 +406,6 @@ function main()
         else
             rethrow()
         end
-    end
-
-    # Prepare plotting
-    backend = ensure_backend()
-    if backend == :gl
-        using GLMakie
-    else
-        using CairoMakie
     end
 
     θplot = opts.degrees ? data.theta .* (180 / pi) : data.theta

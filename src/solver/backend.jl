@@ -47,6 +47,7 @@ mutable struct SolverTimestepState
     error::Float64
     converged::Bool
     needs_ab2_bootstrap::Bool
+    previous_dt::Float64  # interval between the two stored nonlinear evaluations
 end
 
 """
@@ -151,13 +152,16 @@ struct SolverRuntime{
     timestep_state::SolverTimestepState
 end
 
+_solver_print_row(io, label, value) = println(io, "   ", label, ": ", value)
+_solver_yesno(value::Bool) = value ? "yes" : "no"
+
 function Base.show(io::IO, ::MIME"text/plain", backend::SolverBackend)
     cfg = backend.shtns_config
     println(io, "GeoDynamo SolverBackend")
     println(io, "├─ transforms")
     _solver_print_row(io, "backend", "SHTnsKit + PencilArrays + PencilFFTs")
     _solver_print_row(io, "architecture", backend.architecture)
-    _solver_print_row(io, "compute device", SHTnsKit.get_config_device(cfg.sht_config))
+    _solver_print_row(io, "compute device", get_backend(transform_arch(cfg)))
     _solver_print_row(io, "lmax / mmax", "$(cfg.lmax) / $(cfg.mmax)")
     _solver_print_row(io, "Nθ × Nφ", "$(cfg.nlat) × $(cfg.nlon)")
     _solver_print_row(io, "spectral modes", cfg.nlm)
@@ -187,7 +191,7 @@ function Base.show(io::IO, ::MIME"text/plain", topography::SolverTopographyState
                                           "ready")
 end
 
-function create_shtns_config(::CPU, params::SolverParameters)
+function create_shtns_config(arch::AbstractArchitecture, params::SolverParameters)
     return SOLVER_SHTNS_CONFIG_BUILDER(
         lmax = params.lmax,
         mmax = params.mmax,
@@ -195,21 +199,7 @@ function create_shtns_config(::CPU, params::SolverParameters)
         nlon = params.nlon,
         nr = params.nr,
         optimize_decomp = true,
-        device = :cpu
-    )
-end
-
-function create_shtns_config(::GPU, params::SolverParameters)
-    # Non-CUDA GPU: SHTnsKit has no native support; use CPU SHTns config.
-    # Physical data arrays live on the GPU; transforms run on CPU.
-    return SOLVER_SHTNS_CONFIG_BUILDER(
-        lmax = params.lmax,
-        mmax = params.mmax,
-        nlat = params.nlat,
-        nlon = params.nlon,
-        nr = params.nr,
-        optimize_decomp = true,
-        device = :cpu
+        device = arch
     )
 end
 
@@ -359,27 +349,30 @@ function create_solver_fields(::Type{T}, backend::SolverBackend{<:AbstractArchit
 end
 
 function build_velocity_implicit_matrices(cfg, domain, E, dt, velocity_bc_code;
+        mass_coeff::Float64 = E,
+        T::Type = Float64,
         theta::Float64 = 0.5,
         inner_regularity::Bool = false)
     return (
         tor = SOLVER_VELOCITY_TOROIDAL_MATRIX_BUILDER(
-            cfg, domain, E, dt; velocity_bc_code = velocity_bc_code, mass_coeff = E,
+            cfg, domain, E, dt; velocity_bc_code = velocity_bc_code, mass_coeff, T = T,
             theta = theta, inner_regularity = inner_regularity
         ),
         pol = SOLVER_VELOCITY_POLOIDAL_MATRIX_BUILDER(
-            cfg, domain, E, dt; velocity_bc_code = velocity_bc_code, mass_coeff = E,
+            cfg, domain, E, dt; velocity_bc_code = velocity_bc_code, mass_coeff, T = T,
             theta = theta
         )
     )
 end
 
 function build_magnetic_implicit_matrices(cfg, domain, dt;
+        T::Type = Float64,
         theta::Float64 = 0.5,
         inner_regularity::Bool = false)
     return (
-        tor = SOLVER_MAGNETIC_TOROIDAL_MATRIX_BUILDER(cfg, domain, 1.0, dt;
+        tor = SOLVER_MAGNETIC_TOROIDAL_MATRIX_BUILDER(cfg, domain, 1.0, dt; T = T,
             theta = theta, inner_regularity = inner_regularity),
-        pol = SOLVER_MAGNETIC_POLOIDAL_MATRIX_BUILDER(cfg, domain, 1.0, dt;
+        pol = SOLVER_MAGNETIC_POLOIDAL_MATRIX_BUILDER(cfg, domain, 1.0, dt; T = T,
             theta = theta, inner_regularity = inner_regularity)
     )
 end
@@ -428,9 +421,9 @@ end
     dt,
     temperature_bc_code,
     inner_regularity::Bool = false;
-    theta::Float64 = 0.5) = SOLVER_TEMPERATURE_MATRIX_BUILDER(
+    T::Type = Float64, theta::Float64 = 0.5) = SOLVER_TEMPERATURE_MATRIX_BUILDER(
     cfg, domain, diffusivity, dt; temperature_bc_code = temperature_bc_code,
-    theta = theta, inner_regularity = inner_regularity)
+    T = T, theta = theta, inner_regularity = inner_regularity)
 
 @inline solver_build_composition_implicit_matrix(cfg,
     domain,
@@ -438,9 +431,9 @@ end
     dt,
     composition_bc_code,
     inner_regularity::Bool = false;
-    theta::Float64 = 0.5) = SOLVER_COMPOSITION_MATRIX_BUILDER(
+    T::Type = Float64, theta::Float64 = 0.5) = SOLVER_COMPOSITION_MATRIX_BUILDER(
     cfg, domain, diffusivity, dt; composition_bc_code = composition_bc_code,
-    theta = theta, inner_regularity = inner_regularity)
+    T = T, theta = theta, inner_regularity = inner_regularity)
 
 # Shared core for both the eager (construction-time) and rebuild (dt-change)
 # implicit-matrix paths. `dt` is the authoritative timestep — callers pass it
@@ -452,7 +445,8 @@ function _build_implicit_matrices_dict(
     inner_regularity = p.geometry === :ball
     matrices = Dict{Symbol, OldImplicitMatrices{T}}()
     velocity = build_velocity_implicit_matrices(
-        cfg, outer, p.Ek, dt, _velocity_bc_code(p.velocity_bcs);
+        cfg, outer, p.Ek, dt, _velocity_bc_code(p.velocity_bcs); T = T,
+        mass_coeff = velocity_mass(p),
         theta = theta,
         inner_regularity = inner_regularity)
     matrices[:velocity_tor] = velocity.tor
@@ -472,7 +466,7 @@ function _build_implicit_matrices_dict(
             T, cfg, outer, ic_domain, dt; theta = theta)
         magnetic_ic_admittance = magnetic.admittance
     else
-        magnetic = build_magnetic_implicit_matrices(cfg, outer, dt;
+        magnetic = build_magnetic_implicit_matrices(cfg, outer, dt; T = T,
             theta = theta,
             inner_regularity = inner_regularity)
     end
@@ -481,11 +475,11 @@ function _build_implicit_matrices_dict(
 
     matrices[:temperature] = solver_build_temperature_implicit_matrix(
         cfg, outer, p.Pm / p.Pr, dt, _thermal_bc_code(p.temperature_bcs),
-        inner_regularity; theta = theta)
+        inner_regularity; T = T, theta = theta)
     if p.include_composition
         matrices[:composition] = solver_build_composition_implicit_matrix(
             cfg, outer, p.Pm / p.Sc, dt, _composition_bc_code(p.composition_bcs),
-            inner_regularity; theta = theta)
+            inner_regularity; T = T, theta = theta)
     end
     return matrices, magnetic_ic_admittance
 end
@@ -571,7 +565,8 @@ function create_solver_timestep_state(backend::SolverBackend{<:AbstractArchitect
         0,
         Inf,
         false,
-        true
+        true,
+        0.0
     )
 end
 
@@ -686,8 +681,6 @@ function create_solver_runtime(::Type{T}, backend::SolverBackend{A};
     transform_workspace = create_transform_workspace(T, backend)
     timestep_state = create_solver_timestep_state(backend)
     backend.shtns_config._buffers.solver_transform_workspace = transform_workspace
-    # Store arch in SHTnsBuffers so SHT dispatch functions can retrieve it (Task 3)
-    backend.shtns_config._buffers.transform_device = backend.architecture
 
     runtime = SolverRuntime(
         velocity,

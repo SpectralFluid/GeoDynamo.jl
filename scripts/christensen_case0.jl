@@ -2,7 +2,7 @@
 # convection). Their scaling: E(∂t + u·∇ − ∇²)u + 2ẑ×u + ∇P = Ra·(r/r_o)·T,
 # E = 1e-3, Ra = 100, Pr = 1, η = 0.35, no-slip, fixed ΔT.
 #
-# GeoDynamo mapping (momentum Ek·∂t u = −Ek(u×ω) − ẑ×u + Ra_geo·r·Θ + Ek∇²u):
+# GeoDynamo mapping (momentum Ek·∂t u = +Ek(u×ω) − ẑ×u + Ra_geo·r·Θ + Ek∇²u):
 #   Coriolis 1 vs their 2  ⇒ Ek_geo = E/2     = 5.0e-4
 #   buoyancy r vs r/r_o    ⇒ Ra_geo = Ra/(2r_o) = 100/(2·1.5384615…) = 32.5
 #   Pm = Pr = 1 (magnetic-diffusion time ≡ viscous time), η = 0.35.
@@ -27,7 +27,7 @@ params = GeoDynamo.SolverParameters(architecture = :cpu,
                     nr = 64, nr_inner = 8, 
                     lmax = LMAX, mmax = LMAX, 
                     nlat = 2 * LMAX, nlon = 4 * LMAX,
-                    Ra = 25.0, Ek = 5.0e-4, Pr = 1.0, Pm = 1.0, Sc = 1.0,
+                    Ra = 32.5, Ek = 5.0e-4, Pr = 1.0, Pm = 1.0, Sc = 1.0,
                     timestep = DT, start_time = 0.0, end_time = 10.0, stop_iteration = 10_000_000,
                     include_magnetic = false, include_composition = false,
                     timestepper = GeoDynamo.CNAB2(), topography_enabled = false, stefan_enabled = false,

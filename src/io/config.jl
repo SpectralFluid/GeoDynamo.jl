@@ -147,9 +147,10 @@ Return a copy of `config` that writes field and scalar output with precision `T`
 
 All scheduling, metadata, directory, and layout settings are preserved.
 """
-function with_output_precision(config::OutputConfig, ::Type{T}) where {T <: AbstractFloat}
+function with_output_precision(config::OutputConfig, ::Type{T};
+        output_space = config.output_space) where {T <: AbstractFloat}
     return OutputConfig(
-        config.output_space,
+        output_space,
         config.output_dir,
         config.filename_prefix,
         config.include_metadata,

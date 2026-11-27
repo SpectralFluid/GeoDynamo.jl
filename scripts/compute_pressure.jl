@@ -114,7 +114,7 @@ function compute_divergence_spectral_angular!(div_data::AbstractArray{T,3},
         # For scalar field f expanded as f = Σ f_lm Y_lm:
         # ∂f/∂θ involves coupling between (l,m) and (l±1,m) modes
         # We use SHTnsKit's gradient function which returns (∂f/∂θ, (1/sinθ)∂f/∂φ)
-        d_sinθVθ_dθ, _ = SHTnsKit.SH_to_grad_spat(sht_config, sinθ_Vθ_lm)
+        d_sinθVθ_dθ, _ = SHTnsKit.synthesis_grad(sht_config, sinθ_Vθ_lm)
 
         # Build term 2: (1/(r sinθ)) * d(sinθ V_θ)/dθ
         term2 = zeros(T, nlat, nlon)
@@ -200,7 +200,7 @@ function spectral_theta_derivative!(dfdθ::AbstractMatrix{T}, f::AbstractMatrix{
     f_lm = SHTnsKit.analysis(sht_config, f)
 
     # Use SHTnsKit's gradient: returns (∂f/∂θ, (1/sinθ)∂f/∂φ)
-    grad_θ, _ = SHTnsKit.SH_to_grad_spat(sht_config, f_lm)
+    grad_θ, _ = SHTnsKit.synthesis_grad(sht_config, f_lm)
 
     dfdθ .= grad_θ
     return dfdθ

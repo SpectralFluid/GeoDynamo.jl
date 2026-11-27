@@ -8,7 +8,7 @@
 #   finalize:  u⁺ = linear + dt·k1 + 2dt·φ2_full·(n_stage − n₀)  (+ BC)
 #
 # Velocity poloidal runs in the Stage-4B W-split: the stage machinery advances
-# V := Ek·D_pol·P (cache built on D_pol, diffusivity 1, N_W unscaled); P is
+# V := M·D_pol·P (cache built on D_pol, diffusivity Pm, N_W unscaled); P is
 # recovered from V with Dirichlet walls + φ1-column influence corrections at
 # the stage (dt/2 Greens) and the finalize (dt Greens), all packed as
 # constants by build_gpu_erk2_state.
@@ -125,14 +125,14 @@ function _gpu_erk2_finalize!(dst, acc, nstage, fld, dt, bc, nr, ws, tag::Symbol;
     return dst
 end
 
-# P ← recover(V): V/Ek with zeroed walls through the Dirichlet P-solve, then
+# P ← recover(V): V/M with zeroed walls through the Dirichlet P-solve, then
 # the φ1-column influence correction with the packed per-degree Greens
 # (`half` picks the dt/2 vs dt set). Mirrors _erk2_poloidal_recover!.
-function _gpu_erk2_recover_P!(P, V, wsplit, rec, Ek, bw::Int, ws, tag::Symbol; half::Bool)
+function _gpu_erk2_recover_P!(P, V, wsplit, rec, mass_coeff, bw::Int, ws, tag::Symbol; half::Bool)
     T = eltype(P)
     nr = size(P, 3)
     Wv = gpu_scratch!(ws, Symbol(tag, :_Wv), P)
-    @. Wv = V / T(Ek)
+    @. Wv = V / T(mass_coeff)
     Wv[:, :, 1] .= zero(T); Wv[:, :, nr] .= zero(T)
     Pt = gpu_scratch!(ws, Symbol(tag, :_Pt), P)
     gpu_batched_banded_solve!(Pt, Wv, wsplit.plu, bw)
@@ -213,7 +213,7 @@ function _gpu_erk2_nonlinear_pass!(state, out)
         v.tor.spec_r, v.tor.spec_i, v.pol.spec_r, v.pol.spec_i, cfg,
         state.nlops_vel.d1, state.nlops_vel.d2, state.nlops_vel.lfac,
         state.nlops_vel.rinv, state.nlops_vel.rinv2, state.nlops_vel.rscale,
-        state.nlops_vel.sinθ, state.nlops_vel.cosθ, state.nlops_vel.E, lmax, bw;
+        state.nlops_vel.sinθ, state.nlops_vel.cosθ, state.nlops_vel.mass_coeff, lmax, bw;
         ws = ws, tag = :e_vnl,
         T_phys = Tn.data, thermal_factor = state.thermal_factor, r_vec = state.r_vec,
         C_phys = Cn === nothing ? nothing : Cn.data,
@@ -284,7 +284,7 @@ function gpu_erk2_solver_step!(state, erk)
     T = eltype(v.tor.spec_r)
     nr = size(v.tor.spec_r, 3)
     dt = erk.dt
-    Ek = state.nlops_vel.E
+    mass_coeff = state.nlops_vel.mass_coeff
     has_mag = state.magnetic !== nothing && erk.magnetic_tor !== nothing
     has_comp = state.composition !== nothing && erk.composition !== nothing
     wsplit = state.wsplit
@@ -293,14 +293,16 @@ function gpu_erk2_solver_step!(state, erk)
     # --- entry nonlinear pass at u₀ (n₀ for every field) ---
     n0 = _gpu_erk2_nl_arrays(v.tor.spec_r, has_mag, has_comp, work, :e_n0)
     _gpu_erk2_nonlinear_pass!(state, n0)
+    n0.vt_r ./= mass_coeff
+    n0.vt_i ./= mass_coeff
 
-    # --- V₀ = Ek·D_pol·P₀ (the stage machinery advances V, not P) ---
+    # --- V₀ = M·D_pol·P₀ (the stage machinery advances V, not P) ---
     V_r = gpu_scratch!(work, :e_Vr, v.pol.spec_r)
     V_i = gpu_scratch!(work, :e_Vi, v.pol.spec_i)
     gpu_batched_banded_matvec_perl!(V_r, v.pol.spec_r, wsplit.dpol, bw)
     gpu_batched_banded_matvec_perl!(V_i, v.pol.spec_i, wsplit.dpol, bw)
-    @. V_r = T(Ek) * V_r
-    @. V_i = T(Ek) * V_i
+    @. V_r = T(mass_coeff) * V_r
+    @. V_i = T(mass_coeff) * V_i
     V_r[1, :, :] .= zero(T); V_i[1, :, :] .= zero(T)
 
     # --- prepare every field (linear/k1/stage from u₀, n₀) ---
@@ -337,12 +339,14 @@ function gpu_erk2_solver_step!(state, erk)
         p.ur .= p.st_r
         p.ui .= p.st_i
     end
-    _gpu_erk2_recover_P!(v.pol.spec_r, V_r, wsplit, erk.recovery, Ek, bw, work, :e_rcr; half = true)
-    _gpu_erk2_recover_P!(v.pol.spec_i, V_i, wsplit, erk.recovery, Ek, bw, work, :e_rci; half = true)
+    _gpu_erk2_recover_P!(v.pol.spec_r, V_r, wsplit, erk.recovery, mass_coeff, bw, work, :e_rcr; half = true)
+    _gpu_erk2_recover_P!(v.pol.spec_i, V_i, wsplit, erk.recovery, mass_coeff, bw, work, :e_rci; half = true)
 
     # --- stage nonlinear pass at the provisional fields ---
     nstage = _gpu_erk2_nl_arrays(v.tor.spec_r, has_mag, has_comp, work, :e_ns)
     _gpu_erk2_nonlinear_pass!(state, nstage)
+    nstage.vt_r ./= mass_coeff
+    nstage.vt_i ./= mass_coeff
     nlpair0 = (nstage.t_r, nstage.t_i)
     stage_nls = typeof(nlpair0)[nlpair0, (nstage.vt_r, nstage.vt_i), (nstage.vp_r, nstage.vp_i)]
     has_mag && push!(stage_nls, (nstage.mt_r, nstage.mt_i), (nstage.mp_r, nstage.mp_i))
@@ -356,7 +360,7 @@ function gpu_erk2_solver_step!(state, erk)
         _gpu_erk2_finalize!(p.ui, p.acc_i, ns_i, p.fld, dt, p.fld.bc, nr,
             work, Symbol(ftag, :i); imag = true)
     end
-    _gpu_erk2_recover_P!(v.pol.spec_r, V_r, wsplit, erk.recovery, Ek, bw, work, :e_rcr; half = false)
-    _gpu_erk2_recover_P!(v.pol.spec_i, V_i, wsplit, erk.recovery, Ek, bw, work, :e_rci; half = false)
+    _gpu_erk2_recover_P!(v.pol.spec_r, V_r, wsplit, erk.recovery, mass_coeff, bw, work, :e_rcr; half = false)
+    _gpu_erk2_recover_P!(v.pol.spec_i, V_i, wsplit, erk.recovery, mass_coeff, bw, work, :e_rci; half = false)
     return nothing
 end

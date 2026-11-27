@@ -142,7 +142,7 @@ function vector_synthesis_theta_phi(cfg::SHTnsKit.SHTConfig,
                 pol[l+1, m+1] = complex(pol_r[i,r], pol_i[i,r])
             end
         end
-        vt_slice, vp_slice = SHTnsKit.SHsphtor_to_spat(cfg, pol, tor; real_output=true)
+        vt_slice, vp_slice = SHTnsKit.synthesis_sphtor(cfg, pol, tor; real_output=true)
         vt[:,:,r] = vt_slice
         vp[:,:,r] = vp_slice
         # Radial component from poloidal only: v_r = (l(l+1)/r) * P_lm Y_lm

@@ -59,7 +59,7 @@
 # ================================================================================
 
 using PencilArrays
-using SHTnsKit
+import SHTnsKit
 using LinearAlgebra
 using SparseArrays
 
@@ -307,10 +307,13 @@ function compute_composition_nonlinear!(𝔽::SHTnsCompositionField{T},
 
     # Step 3: Compute advection term -u·∇C in physical space (local operation)
     if vel_fields !== nothing
+        vel_fields isa SHTnsVelocityFields && refresh_velocity_physical_fields!(vel_fields, outer_core_domain)
         compute_scalar_advection_local!(𝔽, vel_fields)
     end
 
-    # Step 4: Transform advection back to spectral space
+    add_internal_sources_local!(𝔽, outer_core_domain)
+
+    # Step 4: Transform advection and sources back to spectral space
     if ENABLE_TIMING[]
         t_transform = MPI.Wtime()
     end

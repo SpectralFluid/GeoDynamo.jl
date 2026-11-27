@@ -51,7 +51,7 @@
 # ================================================================================
 
 using PencilArrays
-using SHTnsKit
+import SHTnsKit
 using LinearAlgebra
 using SparseArrays
 

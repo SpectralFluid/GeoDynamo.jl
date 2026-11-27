@@ -56,8 +56,31 @@ end
                GeoDynamo.compute_magnetic_energy(st.fields.magnetic, dom)
 
     GeoDynamo.compute_total_energy!(st)
-    total = st.energy_tracker.total_energy[end]
-
     @test expected > 0
-    @test total ≈ expected rtol = 1e-10
+    if MPI.Comm_rank(GeoDynamo.get_comm()) == 0
+        @test last(st.energy_tracker.total_energy) ≈ expected rtol = 1e-10
+    else
+        @test isempty(st.energy_tracker.total_energy)
+    end
+end
+
+@testset "Poloidal energy equals the physical volume integral" begin
+    g = SphericalShellGrid(lmax = 4, nr = 24, nlat = 12, nlon = 16, nr_inner = 6)
+    m = GeodynamoModel(g; include_magnetic = true)
+    set!(m; magnetic = AnalyticIC(:uniform_field; direction = :z, amplitude = 1.0))
+    dom = m.state.backend.outer_core_domain
+    cfg = m.state.backend.shtns_config
+    energy = GeoDynamo.compute_magnetic_energy(m.magnetic, dom)
+    @test energy ≈ (2π / 3) * (dom.r[end, 4]^3 - dom.r[1, 4]^3) rtol = 1e-11
+
+    set!(m; velocity = RandomPerturbation(amplitude = 0.001, lmax = 4, seed = 43))
+    v = m.velocity.velocity
+    GeoDynamo.vector_spectral_to_physical!(m.velocity.toroidal, m.velocity.poloidal, v; domain = dom)
+    vr, vt, vp = map(f -> parent(f.data), (v.r_component, v.θ_component, v.φ_component))
+    tr, pr, rr = v.r_component.pencil.axes_local
+    integral = sum((abs2(vr[i,j,k]) + abs2(vt[i,j,k]) + abs2(vp[i,j,k])) *
+        cfg.gauss_weights[t] * (π / cfg.nlon) * dom.r[r, 4]^2 * dom.integration_weights[r]
+        for (k,r) in enumerate(rr), j in eachindex(pr), (i,t) in enumerate(tr))
+    @test GeoDynamo.compute_kinetic_energy(m.velocity, dom) ≈
+        MPI.Allreduce(integral, MPI.SUM, GeoDynamo.get_comm()) rtol = 1e-10
 end

@@ -101,7 +101,7 @@ module bcs
 using MPI
 using PencilArrays
 using PencilFFTs
-using SHTnsKit
+import SHTnsKit
 using NCDatasets
 using LinearAlgebra
 using Base.Threads

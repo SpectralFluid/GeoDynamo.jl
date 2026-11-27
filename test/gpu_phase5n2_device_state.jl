@@ -14,7 +14,7 @@ function build_small_cpu_state()
     params = GeoDynamo.SolverParameters(
         geometry = :shell, lmax = 6, mmax = 6, nlat = 14, nlon = 28, nr = 8, nr_inner = 4,
         radial_bandwidth = 3, radius_ratio = 0.35,
-        Ek = 1e-3, Ra = 1e5, Pm = 1.0, Pr = 1.0, timestep = 1e-4,
+        Ek = 1e-3, Ra = 1e5, Pm = 2.0, Pr = 1.0, timestep = 1e-4,
         include_magnetic = true, include_composition = true,
         temperature_bcs = GeoDynamo.BoundaryConditions(
             inner = GeoDynamo.FixedTemperature(0.0), outer = GeoDynamo.FixedTemperature(0.0)),
@@ -80,14 +80,14 @@ end
         p = st.parameters
         # Scalar mass coefficient is 1 (diffusivity is folded into the implicit
         # operator L, which the GPU reuses from the CPU matrices) ⇒ inv_dt = 1/dt,
-        # NOT (Pm/Pr)/dt. (Pm=Pr=1 here, so this only changed the intent, not the value.)
         @test gst.inv_dt_temp ≈ 1.0 / p.timestep
         @test gst.inv_dt_comp ≈ 1.0 / p.timestep
-        @test gst.inv_dt_vel ≈ p.Ek / p.timestep
+        @test gst.inv_dt_vel ≈ (p.Ek / p.Pm) / p.timestep
         @test gst.inv_dt_mag ≈ 1.0 / p.timestep
         @test gst.thermal_factor ≈ (p.Pm / p.Pr) * p.Ra
         @test gst.comp_factor ≈ (p.Pm / p.Sc) * p.RaC
-        @test gst.lorentz_coeff ≈ 1.0 / p.Pm
+        @test gst.lorentz_coeff == 1.0
+        @test gst.nlops_vel.mass_coeff ≈ p.Ek / p.Pm
         @test gst.nlops_vel.E ≈ p.Ek
         @test gst.linear_weight ≈ 0.5
         # operators present + right length / orientation

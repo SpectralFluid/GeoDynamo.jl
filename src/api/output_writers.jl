@@ -253,7 +253,7 @@ ranks.  When MPI is not initialized (e.g. unit tests) this falls back to
 logging an info message without performing I/O.
 """
 function _run_output_writer!(ow::FieldWriter, sim, ctx::_ScheduleContext)
-    should_fire(ow.schedule, ctx) || return nothing
+    _scheduled(ow.schedule, ctx) || return nothing
 
     if !MPI.Initialized()
         @info "FieldWriter (no-op: MPI not initialized)" path=ow.path step=ctx.step
@@ -279,6 +279,7 @@ function _run_output_writer!(ow::FieldWriter, sim, ctx::_ScheduleContext)
     tracker = _writer_tracker!(ow, config, state.time)  # persistent: numbers advance
 
     metadata = Dict{String, Any}(
+        "radial_bandwidth" => state.parameters.radial_bandwidth,
         "current_time" => state.time,
         "current_step" => state.step
     )
@@ -288,7 +289,7 @@ function _run_output_writer!(ow::FieldWriter, sim, ctx::_ScheduleContext)
         # the Dict-based write_fields! so only requested fields are written.
         # extract_field_info / compute_diagnostics / setup_variables! all guard
         # on haskey, so a partial dict is safe.
-        selected = _select_output_fields(extract_all_fields(state), ow.fields)
+        selected = _select_output_fields(_history_fields(state), ow.fields)
         write_fields!(selected, tracker, metadata, config,
             state.runtime.shtns_config,
             state.runtime.shtns_config.pencils;
@@ -315,7 +316,7 @@ NOTE: The underlying `write_restart!` in `io/writer.jl` requires a
 an `OutputConfig`.  When MPI is not initialized this falls back to logging.
 """
 function _run_output_writer!(ow::CheckpointWriter, sim, ctx::_ScheduleContext)
-    should_fire(ow.schedule, ctx) || return nothing
+    _scheduled(ow.schedule, ctx) || return nothing
 
     if !MPI.Initialized()
         @info "CheckpointWriter (no-op: MPI not initialized)" path=ow.path step=ctx.step
@@ -341,6 +342,7 @@ function _run_output_writer!(ow::CheckpointWriter, sim, ctx::_ScheduleContext)
     tracker = _writer_tracker!(ow, config, state.time)
 
     metadata = Dict{String, Any}(
+        "radial_bandwidth" => state.parameters.radial_bandwidth,
         "current_time" => state.time,
         "current_step" => state.step
     )
@@ -377,14 +379,7 @@ end
 Iterates over `sim.output_writers`, builds a `_ScheduleContext` from the
 current simulation state, and fires each writer whose schedule returns `true`.
 """
-function _run_output_writers!(sim)
-    # `write_fields!`/`write_restart!` are COLLECTIVE, and `should_fire` gates them
-    # (line ~110). A WallTimeInterval read from each rank's own clock can answer
-    # differently on the same step, putting one rank inside the write's MPI.Bcast!
-    # while another steps on — the deadlock `write_fields!`'s docstring warns about.
-    # `_collective_wtime` broadcasts rank 0's elapsed time so the gate is unanimous.
-    wtime = _collective_wtime(sim)
-    ctx = _ScheduleContext(sim.model.clock.time, sim.model.clock.iteration, wtime)
+function _run_output_writers!(sim, ctx = _schedule_context(sim))
     for ow in values(sim.output_writers)
         _run_output_writer!(ow, sim, ctx)
     end

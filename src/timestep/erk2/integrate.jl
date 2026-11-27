@@ -92,6 +92,7 @@ function prepare_solver_erk2_field!(
         cache::ERK2StageCache{T},
         config::SHTnsConfigType,
         dt::Float64;
+        mass_coeff::Float64 = 1.0,
         bc_spec::Union{SolverERK2BoundarySpec{T}, Nothing} = nothing
 ) where {T}
     cache.use_krylov &&
@@ -112,7 +113,7 @@ function prepare_solver_erk2_field!(
     linear_tmp, k1_tmp,
     stage_tmp,
     stage_phi_tmp = buffers._ws[5], buffers._ws[6], buffers._ws[7], buffers._ws[8]
-    half_dt = T(dt) / T(2)
+    half_dt = T(dt / (2 * mass_coeff))
 
     nlm_total = u.nlm
 
@@ -303,6 +304,7 @@ function finalize_solver_erk2_field!(
         cache::ERK2StageCache{T},
         config::SHTnsConfigType,
         dt::Float64;
+        mass_coeff::Float64 = 1.0,
         bc_spec::Union{SolverERK2BoundarySpec{T}, Nothing} = nothing
 ) where {T}
     cache.use_krylov &&
@@ -312,6 +314,7 @@ function finalize_solver_erk2_field!(
     u_imag = parent(u.data_imag)
     r_range = local_range(u.pencil, 3)
 
+    forcing_dt = T(dt / mass_coeff)
     nr = buffers.nr
     tmp_linear, tmp_k1,
     tmp_Nn, tmp_stage = buffers._ws[1], buffers._ws[2], buffers._ws[3], buffers._ws[4]
@@ -348,7 +351,7 @@ function finalize_solver_erk2_field!(
         delta .= tmp_stage
         @. delta = delta - tmp_Nn
         LA.mul!(correction, phi2, delta)
-        @. result = tmp_linear + dt * tmp_k1 + T(2) * dt * correction
+        @. result = tmp_linear + forcing_dt * tmp_k1 + T(2) * forcing_dt * correction
         if bc_spec !== nothing
             inner_val = boundary_mode_value(bc_spec.inner_mode_values, lm_idx)
             outer_val = boundary_mode_value(bc_spec.outer_mode_values, lm_idx)
@@ -375,7 +378,7 @@ function finalize_solver_erk2_field!(
         delta .= tmp_stage
         @. delta = delta - tmp_Nn
         LA.mul!(correction, phi2, delta)
-        @. result = tmp_linear + dt * tmp_k1 + T(2) * dt * correction
+        @. result = tmp_linear + forcing_dt * tmp_k1 + T(2) * forcing_dt * correction
         if bc_spec !== nothing
             inner_val_i = boundary_mode_value(bc_spec.inner_mode_values_imag, lm_idx)
             outer_val_i = boundary_mode_value(bc_spec.outer_mode_values_imag, lm_idx)
@@ -633,12 +636,12 @@ function integrate_solver_erk2_step!(state::SolverState{
         vel_tor_bc_values.inner_imag,
         vel_tor_bc_values.outer_imag
     )
-    # Stage-4B W-split (ERK2 port): the stage machinery advances V := Ek·D_pol·P
-    # (∂t V = D_pol·V + N_W; cache on D_pol with diffusivity 1, nl unscaled).
+    # Stage-4B W-split (ERK2 port): the stage machinery advances V := (Ek/Pm)·D_pol·P
+    # (∂t V = Pm·D_pol·V + N_W, with the unscaled poloidal forcing).
     # P is recovered from V with Dirichlet walls + φ1-column influence
     # corrections at the stage and the finalize. velocity.work_pol hosts V.
     pol_split = _get_or_build_poloidal_split!(state, velocity_bc_code)
-    _erk2_poloidal_to_V!(state.fields.velocity, pol_split, params.Ek)
+    _erk2_poloidal_to_V!(state.fields.velocity, pol_split, pol_split.mass_coeff)
 
     temp_cache = get_solver_erk2_temperature_cache!(
         state.timestep_caches,
@@ -672,7 +675,7 @@ function integrate_solver_erk2_step!(state::SolverState{
     vel_tor_cache = get_solver_erk2_cache!(
         state.timestep_caches,
         :velocity_toroidal,
-        params.Ek,
+        params.Pm,
         T,
         runtime.shtns_config,
         runtime.outer_core_domain,
@@ -694,13 +697,14 @@ function integrate_solver_erk2_step!(state::SolverState{
         vel_tor_cache,
         runtime.shtns_config,
         params.timestep;
+        mass_coeff = pol_split.mass_coeff,
         bc_spec = vel_tor_bc
     )
 
     vel_pol_cache = get_solver_erk2_cache!(
         state.timestep_caches,
         :velocity_poloidal,
-        1.0,
+        params.Pm,
         T,
         runtime.shtns_config,
         runtime.outer_core_domain,
@@ -856,7 +860,7 @@ function integrate_solver_erk2_step!(state::SolverState{
     apply_solver_erk2_stage!(vel_pol_buffers, state.fields.velocity.work_pol)
     # Stage P-recovery: the stage nonlinears must see a BC-consistent stage P.
     _erk2_poloidal_recover!(state.fields.velocity, pol_split, pol_green,
-        vel_pol_buffers.cache_lookup, params.Ek, true)
+        vel_pol_buffers.cache_lookup, pol_split.mass_coeff, true)
     if mag_tor_buffers !== nothing
         apply_solver_erk2_stage!(mag_tor_buffers, state.fields.magnetic.toroidal)
         apply_solver_erk2_stage!(mag_pol_buffers, state.fields.magnetic.poloidal)
@@ -904,6 +908,7 @@ function integrate_solver_erk2_step!(state::SolverState{
         vel_tor_cache,
         runtime.shtns_config,
         params.timestep;
+        mass_coeff = pol_split.mass_coeff,
         bc_spec = vel_tor_bc
     )
     finalize_solver_erk2_field!(
@@ -917,7 +922,7 @@ function integrate_solver_erk2_step!(state::SolverState{
     # Final P-recovery (full-step φ1 Greens) — replaces the legacy
     # no-penetration influence correction.
     _erk2_poloidal_recover!(state.fields.velocity, pol_split, pol_green,
-        vel_pol_buffers.cache_lookup, params.Ek, false)
+        vel_pol_buffers.cache_lookup, pol_split.mass_coeff, false)
 
     if mag_tor_buffers !== nothing
         finalize_solver_erk2_field!(

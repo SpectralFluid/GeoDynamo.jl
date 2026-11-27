@@ -96,7 +96,7 @@ function create_velocity_toroidal_matrices(config::SHTnsKitConfig,
     bw = radial_bandwidth(domain)
     N = domain.N
 
-    # Mass coefficient: c1/dt (Fortran: c1=Ek for velocity)
+    # Mass coefficient: c1/dt (Fortran: c1=Ek/Pm for velocity)
     inv_dt = T(mass_coeff / dt)
     θ_T = T(theta)
     minus_θ = -θ_T
@@ -214,7 +214,7 @@ function create_velocity_poloidal_matrices(config::SHTnsKitConfig,
     bw = radial_bandwidth(domain)
     N = domain.N
 
-    # Mass coefficient: c1/dt (Fortran: c1=Ek for velocity)
+    # Mass coefficient: c1/dt (Fortran: c1=Ek/Pm for velocity)
     inv_dt = T(mass_coeff / dt)
     θ_T = T(theta)
     minus_θ = -θ_T
@@ -511,7 +511,7 @@ end
     create_velocity_poloidal_split_matrices(config, domain, Ek, dt; velocity_bc_code, theta=0.5, ball=false, T=Float64)
 
 Stage-4B W-split operators for the pressure-free poloidal momentum equation
-    Ek(∂t − D_pol)W = N_W,   W = D_pol·P,   D_pol = ∂_rr − l(l+1)/r²
+    (M∂t − Ek·D_pol)W = N_W,   W = D_pol·P,   D_pol = ∂_rr − l(l+1)/r²
 with P-recovery using Dirichlet rows at both walls (shell) or a Robin
 center-regularity inner row (`ball=true`), and cached no-slip influence
 responses enforcing P′=0 (velocity_bc_code == 1). Other BC codes error loudly
@@ -533,6 +533,7 @@ function create_velocity_poloidal_split_matrices(config::SHTnsKitConfig,
         Ek::Float64,
         dt::Float64;
         velocity_bc_code::Int,
+        mass_coeff::Float64 = Ek,
         theta::Float64 = 0.5,
         ball::Bool = false,
         T::Type{<:Number} = Float64)
@@ -547,7 +548,7 @@ function create_velocity_poloidal_split_matrices(config::SHTnsKitConfig,
     bw = radial_bandwidth(domain)
     N = domain.N
     reg_r_inv = ball ? domain.r[1, 3] : 0.0
-    inv_dt = T(Ek / dt)
+    inv_dt = T(mass_coeff / dt)
     θ_T = T(theta)
 
     dpol_op = Vector{BandedMatrix{T}}(undef, nL)
@@ -602,7 +603,7 @@ function create_velocity_poloidal_split_matrices(config::SHTnsKitConfig,
         # Ek·D_pol (explicit CN term)
         w_linear[idx] = BandedMatrix{T}(T(Ek) .* dpol_data, bw, N)
 
-        # W-advance system: (Ek/dt)I − θ·Ek·D_pol  — PDE rows everywhere
+        # W-advance system: (M/dt)I − θ·Ek·D_pol  — PDE rows everywhere
         wsys_data = (-θ_T * T(Ek)) .* dpol_data
         wsys_data[bw + 1, :] .+= inv_dt
         wsys = BandedMatrix{T}(wsys_data, bw, N)
@@ -659,6 +660,6 @@ function create_velocity_poloidal_split_matrices(config::SHTnsKitConfig,
 
     return PoloidalSplitMatrices{T}(dpol_op, w_factor, w_linear, p_factor,
         g1, g2, h1, h2, influence, d1_row_inner, d1_row_outer,
-        l_values, lookup, theta, Ek, dt, ball, reg_r_inv,
+        l_values, lookup, theta, mass_coeff, dt, ball, reg_r_inv,
         ntuple(_ -> Vector{T}(undef, N), 6))
 end

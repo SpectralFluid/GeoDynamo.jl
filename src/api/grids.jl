@@ -14,8 +14,8 @@ function _validate_spectral_grid(lmax::Int, mmax::Int, nlat::Int, nlon::Int)
 end
 
 """
-    SphericalShellGrid(arch=CPU(); lmax, nr, mmax=lmax, nlat=3lmax÷2,
-                       nlon=2nlat, nr_inner=max(2, nr÷4),
+    SphericalShellGrid(arch=CPU(); lmax, nr, mmax=lmax, nlat=3lmax÷2+1,
+                       nlon=max(2nlat,3mmax+1), nr_inner=max(2, nr÷4),
                        r_inner=0.35, r_outer=1.0)
 
 Spherical shell geometry: fluid contained between two concentric spheres
@@ -27,8 +27,8 @@ Spherical shell geometry: fluid contained between two concentric spheres
 - `lmax`: maximum spherical-harmonic degree (required).
 - `nr`: number of radial points (required).
 - `mmax`: maximum order (defaults to `lmax`).
-- `nlat`, `nlon`: latitude/longitude grid sizes (defaults follow the transform's
-  anti-aliasing rule).
+- `nlat`, `nlon`: angular grid sizes. The defaults integrate quadratic products through
+  degree `3lmax` in Gauss latitude and resolve their projection with `nlon > 3mmax`.
 - `nr_inner`: radial points resolving the inner-core region.
 - `r_inner`, `r_outer`: dimensionless shell radii (`0 < r_inner < r_outer`).
 
@@ -52,8 +52,8 @@ end
 function SphericalShellGrid(arch::AbstractArchitecture;
         lmax::Int,
         mmax::Int = lmax,
-        nlat::Int = max(lmax + 1, 3 * lmax ÷ 2),
-        nlon::Int = 2 * nlat,
+        nlat::Int = dealiased_nlat(lmax),
+        nlon::Int = max(2 * nlat, dealiased_nlon(mmax)),
         nr::Int,
         nr_inner::Int = max(2, nr ÷ 4),
         r_inner::Float64 = 0.35,
@@ -79,7 +79,7 @@ function Base.show(io::IO, ::MIME"text/plain", g::SphericalShellGrid)
 end
 
 """
-    SphericalBallGrid(arch=CPU(); lmax, nr, mmax=lmax, nlat=3lmax÷2, nlon=2nlat)
+    SphericalBallGrid(arch=CPU(); lmax, nr, mmax=lmax, nlat=3lmax÷2+1, nlon=max(2nlat,3mmax+1))
 
 Full-sphere geometry: fluid filling a ball (`0 ≤ r ≤ 1`) with no inner boundary,
 like a stellar core or early planetary interior. This is the grid passed to
@@ -90,8 +90,8 @@ like a stellar core or early planetary interior. This is the grid passed to
 - `lmax`: maximum spherical-harmonic degree (required).
 - `nr`: number of radial points (required).
 - `mmax`: maximum order (defaults to `lmax`).
-- `nlat`, `nlon`: latitude/longitude grid sizes (defaults follow the transform's
-  anti-aliasing rule).
+- `nlat`, `nlon`: angular grid sizes. The defaults integrate quadratic products through
+  degree `3lmax` in Gauss latitude and resolve their projection with `nlon > 3mmax`.
 
 Unlike [`SphericalShellGrid`](@ref) there is no `r_inner`/`nr_inner`; regularity
 at the origin is enforced by the ball solver.
@@ -113,8 +113,8 @@ end
 function SphericalBallGrid(arch::AbstractArchitecture;
         lmax::Int,
         mmax::Int = lmax,
-        nlat::Int = max(lmax + 1, 3 * lmax ÷ 2),
-        nlon::Int = 2 * nlat,
+        nlat::Int = dealiased_nlat(lmax),
+        nlon::Int = max(2 * nlat, dealiased_nlon(mmax)),
         nr::Int)
     _validate_spectral_grid(lmax, mmax, nlat, nlon)
     nr >= 2 || throw(ArgumentError("nr must be >= 2 (got $nr); a single radial point is degenerate"))

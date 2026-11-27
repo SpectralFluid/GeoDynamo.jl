@@ -164,25 +164,27 @@ GeoDynamo.jl builds on a robust stack of Julia packages:
 
 The solver advances the nondimensional Boussinesq MHD system from
 *Sreenivasan & Kar, Phys. Rev. Fluids* **3**, 093801 (2018), using
-magnetic-diffusion time units. In the implementation, the velocity equation
-keeps `E == Ek` as the mass coefficient on the time derivative.
+magnetic diffusion time units. With `E = Ek = ν/(2Ωd²)` and Elsasser field
+scale `√(2Ωρμη)`, the velocity mass coefficient is `M = E/Pm`.
 
 ### Momentum
 
 ```math
-E\frac{\partial \boldsymbol{u}}{\partial t}
+M\frac{\partial \boldsymbol{u}}{\partial t}
   = E\nabla^2 \boldsymbol{u}
     + \boldsymbol{N}_u(\boldsymbol{u}, \boldsymbol{B}, T, C)
 ```
 
 ```math
 \boldsymbol{N}_u =
-E(\boldsymbol{u}\times\boldsymbol{\omega})
+M(\boldsymbol{u}\times\boldsymbol{\omega})
 -\hat{\boldsymbol{z}}\times\boldsymbol{u}
 +\frac{\mathrm{Pm}}{\mathrm{Pr}}\mathrm{Ra}\,rT\,\hat{\boldsymbol{r}}
 +\frac{\mathrm{Pm}}{\mathrm{Sc}}\mathrm{Ra}_C\,rC\,\hat{\boldsymbol{r}}
-+\frac{1}{\mathrm{Pm}}(\nabla\times\boldsymbol{B})\times\boldsymbol{B}
++(\nabla\times\boldsymbol{B})\times\boldsymbol{B}
 ```
+
+The solver removes the pressure gradient by projecting the forcing onto the toroidal and poloidal equations.
 
 ### Temperature & Magnetic Field
 

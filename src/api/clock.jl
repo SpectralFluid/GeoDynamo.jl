@@ -42,8 +42,8 @@ function Base.getproperty(c::Clock, name::Symbol)
 end
 
 function Base.setproperty!(c::Clock{T}, name::Symbol, x) where {T}
-    name === :last_Δt && return setfield!(c, :last_dt, T(x))
-    return setfield!(c, name, x)
+    field = name === :last_Δt ? :last_dt : name
+    return setfield!(c, field, convert(fieldtype(typeof(c), field), x))
 end
 
 Base.propertynames(c::Clock) = (fieldnames(Clock)..., :last_Δt)

@@ -78,7 +78,12 @@ import SHTnsKit
             GeoDynamo.gpu_scalar_spectral_to_physical!(cphys, cspec, cfg)   # CPU reference
 
             gspec = GeoDynamo.field_to_device(GPU(), (copy(cspec.data_real), copy(cspec.data_imag)), cfg, nr)
+            @test eltype(gspec.data_real) === eltype(cspec.data_real)
             gphys = GeoDynamo.allocate_gpu_physical_field(Float64, GPU(), cfg, nr)
+            alm = complex.(gspec.data_real[:, :, 1], gspec.data_imag[:, :, 1])
+            spatial = GeoDynamo._scalar_synth(sht, alm)
+            @test spatial isa CUDA.CuArray
+            @test GeoDynamo._scalar_anal(sht, spatial) isa CUDA.CuArray
             GeoDynamo.gpu_scalar_spectral_to_physical!(gphys, gspec, cfg)   # GPU path
             @test gphys.data isa CUDA.CuArray
             # GPU ≈ CPU synthesis (reduction reorder → tolerance, not bitwise)

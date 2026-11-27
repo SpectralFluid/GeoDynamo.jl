@@ -12,7 +12,7 @@ module InitialConditions
 
 using LinearAlgebra
 using Random
-using SHTnsKit
+import SHTnsKit
 using NCDatasets
 using MPI
 

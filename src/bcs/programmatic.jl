@@ -15,7 +15,7 @@
 # Note: This file is included within the bcs module
 # All necessary packages are imported at the module level
 
-using SHTnsKit
+import SHTnsKit
 
 # ================================================================================
 # Spherical Harmonic Pattern Type

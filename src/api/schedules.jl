@@ -22,6 +22,16 @@ struct _ScheduleContext
     time::Float64
     step::Int
     wtime::Float64   # wall-clock seconds since run! started
+    decisions::IdDict{AbstractSchedule, Bool}
+end
+_ScheduleContext(t, step, wtime) = _ScheduleContext(t, step, wtime, IdDict{AbstractSchedule, Bool}())
+_schedule_context(sim) = _ScheduleContext(sim.model.clock.time, sim.model.clock.iteration,
+    _collective_wtime(sim))
+
+# A schedule advances once per simulation event, even when several consumers share it.
+_scheduled(s::IterationInterval, ctx::_ScheduleContext) = should_fire(s, ctx)
+_scheduled(s::AbstractSchedule, ctx::_ScheduleContext) = get!(ctx.decisions, s) do
+    should_fire(s, ctx)
 end
 
 """

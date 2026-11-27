@@ -128,6 +128,12 @@ function extract_field_info(
         end
     end
 
+    # Coordinate variables describe the entire pencil grid even when this rank
+    # holds only a slab. Resolve their dimensions before constructing the axes.
+    if pencils !== nothing
+        nlat, nlon, nr = size_global(pencils.r)
+    end
+
     # Create coordinate arrays
     theta = nlat > 0 ? collect(range(0, π, length = nlat)) : Float64[]
     phi = nlon > 0 ? collect(range(0, 2π, length = nlon)) : Float64[]
@@ -158,23 +164,6 @@ function extract_field_info(
         m_values = config.m_values[1:min(length(config.m_values), nlm)]
         theta = config.theta_grid
         phi = config.phi_grid
-    end
-
-    # The radial extent is GLOBAL even when r is distributed across r-ranks
-    # (Phase 2 r×θ): the NetCDF file stores the full radial column and each rank
-    # writes its slab at a global offset. The local-array sizing above only sees
-    # this rank's r-slab, so recover the global radial count from the pencil.
-    # (When r is local — serial or Phase-1 θ-only — this equals the local nr.)
-    if pencils !== nothing
-        try
-            nr = size_global(pencils.r)[3]
-        catch e
-            # The global radial count sets the NetCDF radial dimension. Silently
-            # swallowing here would leave `nr` at this rank's local slab size and
-            # write a truncated/wrong global radial axis, so fail loud instead.
-            @warn "Failed to read global radial size from pencils.r; cannot set the NetCDF radial dimension" exception = (e, catch_backtrace())
-            rethrow()
-        end
     end
 
     # Prefer the true radial collocation grid when the caller supplies it. The
