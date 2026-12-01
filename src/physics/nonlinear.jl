@@ -320,12 +320,8 @@ solver_main_physical_field(𝔽::TemperatureFieldType{T}) where {T} = 𝔽.tempe
 
 solver_main_physical_field(𝔽::CompositionFieldType{T}) where {T} = 𝔽.composition
 
-# Number of batched cross-rank SPECTRAL collectives issued by the most recent
-# scalar transform.  The Phase-3 path performs exactly ONE θ_comm m-axis
-# redistribution per call (synthesis: Allgatherv in spec_storage_to_solve!;
-# analysis: Allgatherv in solve_to_spec_storage!), batched over ALL radial levels
-# (independent of nr).  The heavy Legendre/FFT work is θ-distributed inside
-# dist_synthesis!/dist_analysis! and is NOT counted here.
+# Counts spectral redistributions over the theta communicator. A single-rank
+# transform copies coefficients directly between its two local arrays.
 const _SCALAR_GATHER_REDUCE_COUNT = Ref(0)
 
 # Number of times the Phase-3 DistTransposePlan scalar path has run (synthesis +
@@ -357,11 +353,7 @@ const _VECTOR_DISTTRANSPOSE_COUNT = Ref(0)
 function _build_scalar_scratch(config, plan)
     Alm      = SHTnsKit.allocate_spectral(plan)
     fspatial = SHTnsKit.allocate_spatial(plan)
-    scratch  = _get_disttranspose_scratch(config, plan)
-    # Share scratch.solve (the adapter's persistent buffer) so that
-    # from_spec_solve! can use the cached Transposition plan t_bwd.
-    # All scalar transform calls are sequential — no aliasing hazard.
-    solve = scratch.solve
+    solve = _transform_solve_buffer(config, plan)
     return (; Alm, fspatial, solve)
 end
 
@@ -384,12 +376,7 @@ function _build_vector_scratch(config, plan)
     Vt     = SHTnsKit.allocate_spatial(plan)    # θ-tangential (nlon, nlat_local, nlev)
     Vp     = SHTnsKit.allocate_spatial(plan)    # φ-tangential
     Vr     = SHTnsKit.allocate_spatial(plan)    # radial (scalar synthesis of vr coeffs)
-    scratch = _get_disttranspose_scratch(config, plan)
-    # Share scratch.solve (the adapter's persistent buffer) so that
-    # from_spec_solve! can use the cached Transposition plan t_bwd.
-    # The vector path calls from_spec_solve! up to three times (S, T, Vr) but
-    # always sequentially, so sharing scratch.solve is safe.
-    solve = scratch.solve
+    solve = _transform_solve_buffer(config, plan)
     # Storage-layout slabs (l_local, m_local, nr) for the solenoidal S and v_r
     # coefficient fields, computed where r is fully local (r-dist support).
     spec_dims = length.(PencilArrays.range_local(config.pencils.spec))
@@ -451,12 +438,8 @@ function _scalar_synthesis_kernel!(config, plan, sc, spec, phys)
     fspatial = sc.fspatial
     solve    = sc.solve
 
-    # 1. spec storage → solve (l/r already aligned; ONE θ_comm m-axis collective).
-    _SCALAR_GATHER_REDUCE_COUNT[] += 1
-    spec_storage_to_solve!(config, solve, parent(spec.data_real), parent(spec.data_imag), plan)
-
-    # 2. solve → Alm (batched r_comm l-transpose; r-full → r-local).
-    from_spec_solve!(config, Alm, solve, plan)
+    _SCALAR_GATHER_REDUCE_COUNT[] += (solve !== nothing)
+    _storage_to_alm!(config, plan, Alm, solve, parent(spec.data_real), parent(spec.data_imag))
 
     # 3. Distributed synthesis: Alm → fspatial (φ,θ,lev), batched over all nr_local.
     SHTnsKit.dist_synthesis!(plan, fspatial, Alm)
@@ -643,13 +626,8 @@ function _scalar_analysis_kernel!(config, plan, sc, phys, spec)
     # 2. Distributed analysis: fspatial → Alm (batched over all nr_local).
     SHTnsKit.dist_analysis!(plan, Alm, fspatial)
 
-    # 3. Alm → solve (batched r_comm l-transpose; r-local → r-full).  Returns the
-    #    cached scratch.solve, consumed immediately below.
-    solve = GeoDynamo.to_spec_solve(config, Alm, plan)
-
-    # 4. solve → spec storage (l/r already aligned; ONE θ_comm m-axis collective).
-    _SCALAR_GATHER_REDUCE_COUNT[] += 1
-    solve_to_spec_storage!(config, parent(spec.data_real), parent(spec.data_imag), solve, plan)
+    _SCALAR_GATHER_REDUCE_COUNT[] += (sc.solve !== nothing)
+    _alm_to_storage!(config, plan, parent(spec.data_real), parent(spec.data_imag), Alm, sc.solve)
 
     _SCALAR_DISTTRANSPOSE_COUNT[] += 1
     return spec

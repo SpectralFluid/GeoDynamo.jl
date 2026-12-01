@@ -45,12 +45,12 @@ components to account for topographic coupling.
 - `config`: TopographyCouplingConfig with coupling parameters
 """
 function apply_magnetic_topography_correction!(magnetic_field, topography::TopographyData,
-        config::TopographyCouplingConfig)
+        config::TopographyCouplingConfig; workspaces = nothing)
     if !config.magnetic_coupling || !config.enabled
         return nothing
     end
 
-    ε = config.epsilon
+    ε = typeof(topography.epsilon)(config.epsilon)
     gaunt = topography.gaunt_cache
 
     if gaunt === nothing
@@ -81,11 +81,11 @@ function apply_magnetic_topography_correction!(magnetic_field, topography::Topog
     p_cache = compute_boundary_derivative_cache(poloidal,
         magnetic_field.∂r,
         magnetic_field.∂²r,
-        magnetic_field.outer_domain)
+        magnetic_field.outer_domain; workspaces)
     t_cache = compute_boundary_derivative_cache(toroidal,
         magnetic_field.∂r,
         magnetic_field.∂²r,
-        magnetic_field.outer_domain)
+        magnetic_field.outer_domain; workspaces)
 
     # Apply corrections at ICB if topography defined
     if topography.icb !== nothing

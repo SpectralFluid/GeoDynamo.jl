@@ -14,7 +14,7 @@ magnetohydrodynamic simulations: `CNAB2`, `ExponentialRungeKutta2`, and
     |:---------|:-------|:----|
     | **Production dynamo runs** | CNAB2 | Robust, well-tested, low cost |
     | **Wave studies / benchmarks** | ExponentialRungeKutta2 | Best transient accuracy |
-    | **Higher-order transients** | RungeKutta3 | Three-stage, third-order explicit recurrence |
+    | **Three-stage integration** | RungeKutta3 | Low-storage RK3 for explicit terms and a second-order diffusion update |
     | **Development / debugging** | CNAB2 | Simplest to understand |
 
 ---
@@ -178,7 +178,7 @@ This allows large timesteps limited only by the CFL condition on advection, not 
 
 ---
 
-## Christensen dynamo benchmark
+## [Christensen dynamo benchmark](@id case1-benchmark)
 
 The Case 1 driver starts from the published temperature and magnetic fields, with a stationary fluid, no-slip walls and an insulating inner core. The full run advances 15 viscous diffusion times and checks kinetic energy, magnetic energy, equatorial temperature, azimuthal velocity, meridional magnetic field and drift frequency. The short run exercises initialization, evolution and sampling. [Christensen et al. (2001), equations 9–12 and Table 2](https://www.ipgp.fr/~aubert/benchmark.pdf)
 
@@ -187,9 +187,49 @@ julia --project=. scripts/christensen_benchmark_case1.jl smoke
 julia --project=. scripts/christensen_benchmark_case1.jl full
 ```
 
+The same driver accepts a device name. With the [Apple Metal test environment](@ref gpu-backend) installed, run
+
+```sh
+julia --project=test/metal scripts/christensen_benchmark_case1.jl smoke metal
+```
+
 The package tests also compare both energies at 0.02 viscous diffusion times on the same degree-16, 33-point radial grid as the independent MagIC run. [MagIC Case 1 reference data](https://github.com/magic-sph/magic/tree/ec661ed4fc8412c2cfbb756e4856226a72f882bc/samples/dynamo_benchmark)
 
-A saturated-state comparison used XSHELLS 2.13 to evolve the published initial condition for 15 viscous times at degree 47 with 96 radial points, then for another 0.7 viscous times at degree 63 with 241 radial points. GeoDynamo continued the resulting field for 1,000 steps at degree 64 with 65 radial points and a magnetic-time step of `1e-5`. At the endpoint, kinetic energy was 30.75481, magnetic energy was 626.01022, temperature was 0.373412, azimuthal velocity was −7.62546, meridional magnetic field was −4.92544 and drift frequency was −3.10247. All six fell within the published uncertainties. Magnetic energy lay 0.00022 above the lower limit of 626.01. [XSHELLS](https://nschaeff.bitbucket.io/xshells/) · [Standard insulating solution in Matsui et al. (2016)](https://doi.org/10.1002/2015GC006159)
+A saturated-state comparison used XSHELLS 2.13 to evolve the published initial condition for 15 viscous times at degree 47 with 96 radial points, then for another 0.7 viscous times at degree 63 with 241 radial points. GeoDynamo continued the resulting field for 1,000 CNAB2 steps at degree 64 with 65 radial points and a magnetic-time step of `1e-5` (0.05 viscous times). Both CPU and Metal met all six published tolerances. [XSHELLS](https://nschaeff.bitbucket.io/xshells/) · [Standard insulating solution in Matsui et al. (2016)](https://doi.org/10.1002/2015GC006159)
+
+On the Apple M5, Metal.jl 1.11.1 and 1.12.1 gave identical endpoint diagnostics with SHTnsKit 3.0.0 at revision `bbbd1d4d`. The Metal drift measurement covers the final 500 steps.
+
+| Case 1 diagnostic | Published value ± tolerance | CPU | Apple Metal |
+| --- | ---: | ---: | ---: |
+| Kinetic energy | 30.773 ± 0.020 | 30.75481 | 30.75858 |
+| Magnetic energy | 626.41 ± 0.40 | 626.01022 | 626.02079 |
+| Equatorial temperature | 0.37338 ± 0.00040 | 0.373412 | 0.373416 |
+| Azimuthal velocity | −7.6250 ± 0.0060 | −7.62546 | −7.62618 |
+| Meridional magnetic field | −4.9289 ± 0.0060 | −4.92544 | −4.92565 |
+| Drift frequency | −3.1017 ± 0.0040 | −3.10247 | −3.10353 |
+
+The lower magnetic-energy limit is 626.01000. The CPU continuation cleared it by 0.00022 and the Metal continuation by 0.01079. In a separate 97-point radial-grid check the CPU solution became nonfinite at step 150 with the same timestep. Reducing the timestep to `2.5e-6` kept the solution finite through 800 steps on that grid.
+
+### [Measuring timestep performance](@id case1-performance)
+
+`scripts/bench_step.jl` measures the coupled CNAB2 solver starting from the Case 1 initial condition. It runs six warmup steps and reports the median time and Julia heap bytes per step over seven samples. Each GPU sample waits for all device work to finish. Initialization and diagnostic output are outside the timed region.
+
+```sh
+julia --threads=1 --project=test/metal scripts/bench_step.jl cpu 32 49 5 7
+julia --threads=1 --project=test/metal scripts/bench_step.jl metal 32 49 5 7
+```
+
+The numbers after the device select the maximum spherical-harmonic degree, radial grid size, steps per sample and number of samples. These runs used one MPI rank and one Julia thread on an Apple M5 with Julia 1.13.4, SHTnsKit 3.0.0 at `bbbd1d4d` and Metal.jl 1.12.1.
+
+| Maximum degree | Radial points | Steps per sample | CPU Float64 (ms/step) | Metal Float32 (ms/step) | CPU heap (KiB/step) | Metal host heap (KiB/step) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 33 | 8 | 6.11 | 33.45 | 54.1 | 284.0 |
+| 32 | 49 | 5 | 42.42 | 28.43 | 54.1 | 284.7 |
+| 64 | 65 | 3 | 312.15 | 56.48 | 54.0 | 285.1 |
+
+On the degree-16 grid with 33 radial points, the median CPU RK3 step allocated 161,840 Julia heap bytes over five steps after 12 warmup steps. On Metal, vector synthesis now prepares the radial, spheroidal and toroidal coefficients together. A single kernel per real or imaginary component also enforces both poloidal boundary conditions.
+
+With these kernels and `gpu_sync = :output`, the median Julia heap allocation per Metal step was 289,968 bytes for CNAB2, 585,808 bytes for ERK2 and 856,304 bytes for RK3. These measurements used 12 warmup steps followed by 11 individually synchronized steps. With `gpu_sync = :every`, CNAB2 allocated 319,952 host bytes per step. The median number of new Metal buffers per step was zero in all four runs.
 
 ## CNAB2: Crank–Nicolson Adams–Bashforth 2
 
@@ -222,7 +262,7 @@ second-order Crank–Nicolson for the linear term.
    - One factorization per spherical harmonic degree ℓ
    - Cached in `SHTnsImplicitMatrices` for reuse
 
-3. **Apply boundary conditions** after solve
+3. **Enforce boundary data** through the implicit boundary rows and the velocity poloidal influence correction.
 
 ### Usage
 
@@ -234,6 +274,7 @@ simulation = Simulation(
     model;
     Δt=1e-5,
     timestepper=CNAB2(theta=0.5),
+    stop_iteration=100,
 )
 ```
 
@@ -241,8 +282,8 @@ simulation = Simulation(
 
 | Property | Value |
 |:---------|:------|
-| Order | 2nd (both linear and nonlinear) |
-| Stability | A-stable for θ ≥ 0.5 |
+| Order | Second order at `theta=0.5`. Other fixed weights give first-order linear time accuracy. |
+| Diffusion stability | The implicit theta method is A-stable for θ ≥ 0.5. The explicit nonlinear terms still limit the timestep. |
 | Memory | 1 previous nonlinear term |
 | Cost | 1 LU solve per (ℓ,m) mode per field |
 
@@ -312,7 +353,7 @@ u^* = e^{\frac{\Delta t}{2} L} u^n + \frac{\Delta t}{2} \varphi_1\left(\frac{\De
 **Stage 2:** Full step with midpoint nonlinear evaluation
 
 ```math
-u^{n+1} = e^{\Delta t L} u^n + \Delta t \, \varphi_1(\Delta t L) N^n + \Delta t \, \varphi_2(\Delta t L) \left[N(u^*) - N^n\right]
+u^{n+1} = e^{\Delta t L} u^n + \Delta t \, \varphi_1(\Delta t L) N^n + 2\Delta t \, \varphi_2(\Delta t L) \left[N(u^*) - N^n\right]
 ```
 
 where:
@@ -323,51 +364,15 @@ where:
 
 ### Implementation
 
-Uses dedicated cache structures:
+The solver constructs an `ERK2StageCache` for each active field. Its half-step and full-step exponential and φ matrices are indexed by spherical-harmonic degree. It reuses compatible radial operators across steps. Configure the integrator when creating the simulation.
 
 ```julia
-struct ERK2Cache{T}
-    exp_half::Matrix{T}    # exp(Δt/2 · L)
-    exp_full::Matrix{T}    # exp(Δt · L)
-    phi1_half::Matrix{T}   # φ₁(Δt/2 · L)
-    phi1_full::Matrix{T}   # φ₁(Δt · L)
-    phi2_full::Matrix{T}   # φ₂(Δt · L)
-end
+sim = Simulation(model; Δt=1e-5, timestepper=ExponentialRungeKutta2(),
+                 stop_iteration=10)
+run!(sim)
 ```
 
-Helper functions:
-- `erk2_prepare_field!` — Stage 1 computation
-- `erk2_finalize_field!` — Stage 2 and final update
-
-### Cache Management
-
-**Precompute caches (recommended for production):**
-
-```bash
-julia --project scripts/precompute_erk2_caches.jl \
-    --dt=1e-5 \
-    --fields=temperature,vel_tor,vel_pol,mag_tor,mag_pol
-```
-
-**Load precomputed caches:**
-
-```julia
-load_erk2_cache_bundle!(state.erk2_caches, "erk2_caches.jld2")
-```
-
-### Diagnostics
-
-```julia
-# Enable stage residual monitoring
-GeoDynamo.enable_erk2_diagnostics!(interval=10)
-
-# Or via environment variable
-ENV["GEODYNAMO_ERK2_DIAGNOSTICS"] = "true"
-
-# Custom residual analysis
-stats = erk2_stage_residual_stats(buffers)
-println("Max residual: $(stats.max_residual)")
-```
+The CPU solver can report the difference between the midpoint and initial nonlinear terms. Enable reporting with `GeoDynamo.enable_erk2_diagnostics!(interval=10)` and turn it off with `GeoDynamo.disable_erk2_diagnostics!()`. The reported norms are the global maximum and L2 norm.
 
 ### Properties
 
@@ -388,10 +393,10 @@ each substage. It is supported by both solver validation and the high-level
 `Simulation` API.
 
 ```julia
-simulation = Simulation(model; Δt = 1e-5, timestepper = RungeKutta3())
+simulation = Simulation(model; Δt=1e-5, timestepper=RungeKutta3(), stop_iteration=100)
 ```
 
-Use it when third-order transient accuracy is worth the additional stage cost.
+The explicit recurrence is third order on its own. With diffusion, the companion Crank–Nicolson stages give a second-order method. Each full step evaluates the nonlinear terms three times.
 
 ---
 
@@ -418,64 +423,15 @@ hooks.
 
 ## MPI Parallelization
 
-### Data Distribution
+Set `GEODYNAMO_PROC_GRID` to `θ_ranks x r_ranks` without spaces, for example `2x2` for four ranks. Physical fields split latitude and radius and keep longitude local. The spectral solve stores complete radial profiles for its assigned degrees and orders. SHTnsKit's transform and the solver redistribute data between these layouts. All ranks enter collective transforms and output in the same order. [Running with MPI](getting-started.md#Running-with-MPI)
 
-Spectral data is distributed across MPI ranks using PencilArrays:
-- Each rank owns a subset of (ℓ, m) modes: `lm_range`
-- Radial points may also be distributed: `r_range`
+## Changing the timestep
 
-### Critical Pattern for MPI Safety
-
-!!! danger "Avoiding Deadlocks"
-    Time-stepping functions with MPI collectives **must** use global loop bounds:
+`Simulation` advances by `sim.Δt`. To use a smaller step after inspecting a run, change `sim.Δt` before the next step. The solver rebuilds the affected operators and uses the saved previous step length for CNAB2. The built-in `nan_checker` checks for nonfinite fields every 100 iterations and stops a run when it finds one.
 
 ```julia
-nlm_total = field.nlm  # Same for all processes
-
-for lm_idx in 1:nlm_total  # ALL processes iterate ALL modes
-    owns_mode = lm_idx in lm_range  # Check ownership
-
-    # Extract data (only if owned)
-    if owns_mode
-        profile[r_range] .= field_data[local_lm, :]
-    end
-
-    # ALL processes call collective (prevents deadlock)
-    MPI.Allreduce!(profile, MPI.SUM, comm)
-
-    # Perform computation...
-
-    # Store result (only if owned)
-    if owns_mode
-        field_data[local_lm, :] .= result[r_range]
-    end
-end
-```
-
-**Why?** Different processes may own different numbers of modes. If we used `for lm_idx in lm_range`, processes would call `Allreduce` different numbers of times → **deadlock**.
-
----
-
-## Adaptive Timestepping
-
-### CFL-Based Control
-
-```julia
-# Compute CFL-limited timestep
-dt_cfl = compute_cfl_timestep!(velocity_fields, domain)
-
-# Apply Courant factor
-dt = params.courant * dt_cfl  # courant typically 0.5-0.9
-```
-
-### Stability Monitoring
-
-```julia
-# Check for numerical instability
-if check_simulation_state_for_nan(state, step)
-    @warn "NaN detected! Reducing timestep."
-    params.timestep *= 0.5
-end
+sim.Δt *= 0.5
+time_step!(sim)
 ```
 
 ---
@@ -488,9 +444,9 @@ end
 |:---------|:-------|:----------|
 | Production dynamo | **CNAB2** | Robust, well-tested, moderate cost |
 | Wave studies | **ExponentialRungeKutta2** | Best transient accuracy |
-| Higher-order transients | **RungeKutta3** | Third-order, low-storage recurrence |
+| Multistage nonlinear integration | **RungeKutta3** | Three explicit force evaluations per step |
 | Initial development/debugging | **CNAB2** | Simplest to understand |
-| Benchmark comparisons | **ExponentialRungeKutta2** | Reference-quality accuracy |
+| Christensen Case 1 | **CNAB2** | Matches the [benchmark driver](@ref case1-benchmark) |
 
 ### Timestepper Guidelines
 
@@ -498,21 +454,10 @@ end
 |:-------|:------|:------------------------|:------------|
 | Damping | `CNAB2(theta=0.5)` | N/A | N/A |
 | Nonlinear stages | 1 | 2 | 3 |
-| `courant` | 0.5-0.9 | 0.3-0.5 | 0.3-0.5 |
 
 ### Startup Protocol
 
-!!! note "First Timestep"
-    Always pre-warm the nonlinear history on the first step:
-
-    ```julia
-    if step == 1
-        # N^{n-1} = N^n (no history available)
-        copy!(prev_nonlinear, nonlinear)
-    end
-    ```
-
-    This is handled automatically by `apply_implicit_step!`.
+On a fresh CNAB2 run the solver evaluates the current nonlinear force and uses a one-step update to establish history. A full checkpoint supplies the previous nonlinear terms and timestep. [Saving and restarting a simulation](@ref checkpoint-restart)
 
 ---
 
@@ -522,8 +467,7 @@ end
 
 | Action | Details |
 |:-------|:--------|
-| Reduce timestep | Recreate `Simulation(model; Δt = old_Δt / 2)` |
-| Check CFL | Enable `compute_cfl_timestep!` monitoring |
+| Reduce timestep | Set `sim.Δt` to the smaller value before advancing |
 | Increase damping | For CNAB2, try `CNAB2(theta = 0.6)` |
 | Check BCs | Ensure consistent boundary condition application |
 
@@ -533,7 +477,7 @@ end
 |:------|:---------|
 | Loop bounds | Ensure loops with `Allreduce` use global bounds |
 | Consistent `nlm_total` | Verify all ranks have same value |
-| Debug MPI | `export MPI_DEBUG=1` |
+| Process topology | Check that the factors in `GEODYNAMO_PROC_GRID` multiply to the MPI rank count |
 
 ### Poor Accuracy
 
@@ -541,7 +485,7 @@ end
 |:-------|:--------|
 | Reduce timestep | For transient accuracy |
 | Use ExponentialRungeKutta2 | For critical accuracy requirements |
-| Use RungeKutta3 | When third-order transient accuracy is required |
+| Check temporal convergence | Compare the same observable at a fixed final time with `Δt` and `Δt/2` |
 
 ### Memory Issues
 
@@ -557,9 +501,9 @@ end
 
 | Feature | CNAB2 | ExponentialRungeKutta2 | RungeKutta3 |
 |:--------|:------|:------------------------|:------------|
-| **Order** | 2nd | 2nd | 3rd |
+| **Time accuracy with diffusion** | 2nd at `theta=0.5` | 2nd | 2nd |
 | **Linear Treatment** | Implicit | Exponential | Implicit per stage |
 | **Nonlinear Treatment** | AB2 | Midpoint RK | Three-stage low-storage RK |
 | **Memory** | Low | High | Medium |
 | **Cost per Step** | Low | High | High |
-| **Best Use Case** | Production | Wave/transient accuracy | Higher-order transients |
+| **Best Use Case** | Production | Wave/transient accuracy | Multistage nonlinear integration |

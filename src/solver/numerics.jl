@@ -1010,33 +1010,35 @@ function _storage_spheroidal_from_poloidal!(s_re, s_im, p_re, p_im, config, doma
         "(got $(length(r_range)) of $nr levels)")
     (s_re === p_re || s_im === p_im) && error(
         "storage spheroidal coupling writes dst before reading src — dst must not alias src")
-    # Reuse the precomputed banded first-derivative operator instead of
-    # rebuilding it every call. On this (unscaled) outer domain
-    # domain.dr_matrices[1] is exactly create_derivative_matrix(Float64, 1,
-    # domain).data, with the same bandwidth and size, so the mul! result is
-    # bit-for-bit identical.
-    D1   = BandedMatrix{Float64}(domain.dr_matrices[1], domain_bandwidth(domain), nr)
-    # Cached per-step radial scratch (reused across the ~6 solenoidal syntheses/step).
+    bands = domain.dr_matrices[1]
+    bw = domain_bandwidth(domain)
+    modes = local_spectral_lm_map(config)
+    nl = size(p_re, 1)
     bufs = config._buffers
-    if bufs.solenoidal_prof === nothing || length(bufs.solenoidal_prof) != nr
-        bufs.solenoidal_prof = Vector{Float64}(undef, nr)
-        bufs.solenoidal_dpr = Vector{Float64}(undef, nr)
+    if bufs.solenoidal_sum_real === nothing || length(bufs.solenoidal_sum_real) != nl
+        bufs.solenoidal_sum_real = Vector{Float64}(undef, nl)
+        bufs.solenoidal_sum_imag = Vector{Float64}(undef, nl)
     end
-    prof = bufs.solenoidal_prof::Vector{Float64}
-    dpr  = bufs.solenoidal_dpr::Vector{Float64}
-    for (src, dst) in ((p_re, s_re), (p_im, s_im))
-        fill!(dst, 0.0)
-        @inbounds for lm in 1:config.nlm
-            slot = local_spectral_storage_slot(config, lm)
-            slot === nothing && continue
-            for r_idx in 1:nr
-                prof[r_idx] = local_spectral_value(src, slot, r_idx)
+    dr = bufs.solenoidal_sum_real::Vector{Float64}
+    di = bufs.solenoidal_sum_imag::Vector{Float64}
+
+    # Walk contiguous degrees at each stencil point. Each mode still sums the
+    # same radial columns in order and rounds only after division by radius.
+    @inbounds for k in 1:nr, m in axes(p_re, 2)
+        fill!(dr, 0.0)
+        fill!(di, 0.0)
+        for j in max(1, k-bw):min(nr, k+bw)
+            weight = bands[bw + 1 + k - j, j]
+            @simd for l in 1:nl
+                dr[l] += weight * p_re[l, m, j]
+                di[l] += weight * p_im[l, m, j]
             end
-            mul!(dpr, D1, prof)
-            for r_idx in 1:nr
-                r = domain.r[r_idx, 4]
-                set_local_spectral_value!(dst, slot, r_idx, dpr[r_idx] / r)
-            end
+        end
+        r = domain.r[k, 4]
+        for l in 1:nl
+            valid = modes[l, m] != 0
+            s_re[l, m, k] = valid ? dr[l] / r : 0.0
+            s_im[l, m, k] = valid ? di[l] / r : 0.0
         end
     end
     return nothing
@@ -1053,19 +1055,18 @@ function _storage_vr_coeffs!(vr_re, vr_im, p_re, p_im, config, domain,
         "(got $(length(r_range)) of $nr levels)")
     (vr_re === p_re || vr_im === p_im) && error(
         "storage vr coefficients write dst before reading src — dst must not alias src")
-    rN = domain.r[nr, 4]
-    for (src, dst) in ((p_re, vr_re), (p_im, vr_im))
-        fill!(dst, 0.0)
-        @inbounds for lm in 1:config.nlm
-            slot = local_spectral_storage_slot(config, lm)
-            slot === nothing && continue
-            l = config.l_values[lm]
-            for r_idx in 1:nr
-                r_val = domain.r[r_idx, 4]
-                r_val > eps(Float64) * rN || continue
-                set_local_spectral_value!(dst, slot, r_idx,
-                    local_spectral_value(src, slot, r_idx) * vr_factor(l, r_val))
-            end
+    modes = local_spectral_lm_map(config)
+    min_radius = eps(Float64) * domain.r[nr, 4]
+    @inbounds for k in 1:nr, m in axes(p_re, 2), l in axes(p_re, 1)
+        lm = modes[l, m]
+        r = domain.r[k, 4]
+        if lm != 0 && r > min_radius
+            factor = vr_factor(config.l_values[lm], r)
+            vr_re[l, m, k] = p_re[l, m, k] * factor
+            vr_im[l, m, k] = p_im[l, m, k] * factor
+        else
+            vr_re[l, m, k] = 0
+            vr_im[l, m, k] = 0
         end
     end
     return nothing
@@ -1123,17 +1124,12 @@ function _vector_synthesis_kernel!(
         _storage_spheroidal_from_poloidal!(sc.Ssto_re, sc.Ssto_im,
             parent(poloidal.data_real), parent(poloidal.data_imag),
             config, domain)
-        spec_storage_to_solve!(config, solve, sc.Ssto_re, sc.Ssto_im, plan)
+        _storage_to_alm!(config, plan, Slm, solve, sc.Ssto_re, sc.Ssto_im)
     else
-        spec_storage_to_solve!(config, solve, parent(poloidal.data_real),
-                               parent(poloidal.data_imag), plan)
+        _storage_to_alm!(config, plan, Slm, solve,
+            parent(poloidal.data_real), parent(poloidal.data_imag))
     end
-    from_spec_solve!(config, Slm, solve, plan)
-
-    # 2. Toroidal, unchanged.
-    spec_storage_to_solve!(config, solve, parent(toroidal.data_real),
-                           parent(toroidal.data_imag), plan)
-    from_spec_solve!(config, Tlm, solve, plan)
+    _storage_to_alm!(config, plan, Tlm, solve, parent(toroidal.data_real), parent(toroidal.data_imag))
 
     # 3. Distributed sphtor synthesis: (Slm, Tlm) → (Vt, Vp), batched over nr_local.
     SHTnsKit.dist_synthesis_sphtor!(plan, Vt, Vp, Slm, Tlm)
@@ -1156,8 +1152,7 @@ function _vector_synthesis_kernel!(
         _storage_vr_coeffs!(sc.Vrsto_re, sc.Vrsto_im,
             parent(poloidal.data_real), parent(poloidal.data_imag),
             config, domain, vr_factor)
-        spec_storage_to_solve!(config, solve, sc.Vrsto_re, sc.Vrsto_im, plan)
-        from_spec_solve!(config, Vr_alm, solve, plan)
+        _storage_to_alm!(config, plan, Vr_alm, solve, sc.Vrsto_re, sc.Vrsto_im)
         SHTnsKit.dist_synthesis!(plan, Vr, Vr_alm)
         # Function barrier: Vr is ::Any from sc (IdDict); parent(Vr) would be ::Any.
         _copy_spatial_to_physical!(v_r, parent(Vr))
@@ -1258,14 +1253,8 @@ function _vector_analysis_kernel!(config, plan, sc, vector_field, toroidal, polo
 
     _VECTOR_DISTTRANSPOSE_COUNT[] += 1
 
-    # 3. Alm → solve → spec storage via r_comm l-transpose + m-axis bridge, for
-    #    BOTH spectral fields (sequential: solve scratch fully consumed each time).
-    solve = GeoDynamo.to_spec_solve(config, Slm, plan)
-    solve_to_spec_storage!(config, parent(poloidal.data_real),
-                           parent(poloidal.data_imag), solve, plan)
-    solve = GeoDynamo.to_spec_solve(config, Tlm, plan)
-    solve_to_spec_storage!(config, parent(toroidal.data_real),
-                           parent(toroidal.data_imag), solve, plan)
+    _alm_to_storage!(config, plan, parent(poloidal.data_real), parent(poloidal.data_imag), Slm, solve)
+    _alm_to_storage!(config, plan, parent(toroidal.data_real), parent(toroidal.data_imag), Tlm, solve)
 
     return toroidal, poloidal
 end

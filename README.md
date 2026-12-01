@@ -3,10 +3,10 @@
   GeoDynamo.jl
 </h1>
 
-[![CI Status](https://github.com/subhk/GeoDynamo.jl/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/subhk/GeoDynamo.jl/actions/workflows/ci.yml?query=branch%3Amain)
-[![Stable Documentation](https://img.shields.io/badge/docs-stable-blue.svg)](https://subhk.github.io/GeoDynamo.jl/stable/)
-[![Dev Documentation](https://img.shields.io/badge/docs-dev-blue.svg)](https://subhk.github.io/GeoDynamo.jl/dev/)
-[![codecov](https://codecov.io/gh/subhk/GeoDynamo.jl/branch/main/graph/badge.svg)](https://codecov.io/gh/subhk/GeoDynamo.jl)
+[![CI Status](https://github.com/SpectralFluid/GeoDynamo.jl/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SpectralFluid/GeoDynamo.jl/actions/workflows/ci.yml?query=branch%3Amain)
+[![Stable Documentation](https://img.shields.io/badge/docs-stable-blue.svg)](https://spectralfluid.github.io/GeoDynamo.jl/stable/)
+[![Dev Documentation](https://img.shields.io/badge/docs-dev-blue.svg)](https://spectralfluid.github.io/GeoDynamo.jl/dev/)
+[![codecov](https://codecov.io/gh/SpectralFluid/GeoDynamo.jl/branch/main/graph/badge.svg)](https://codecov.io/gh/SpectralFluid/GeoDynamo.jl)
 
 
 GeoDynamo.jl is a Julia solver for rotating convection and self-sustained
@@ -24,7 +24,7 @@ small script can still describe a full reproducible run.
 
 ```julia
 using Pkg
-Pkg.add(url = "https://github.com/subhk/GeoDynamo.jl")
+Pkg.add(url = "https://github.com/SpectralFluid/GeoDynamo.jl")
 
 # or for local development
 Pkg.develop(path = "/path/to/GeoDynamo.jl")
@@ -71,7 +71,7 @@ run!(simulation)
 For MPI-parallel runs:
 
 ```bash
-mpiexecjl -n 4 julia my_simulation.jl
+GEODYNAMO_PROC_GRID=2x2 mpiexecjl -n 4 julia --project=. my_simulation.jl
 ```
 
 ## Complete Setup Example
@@ -156,7 +156,7 @@ run!(simulation)
 Run the script with MPI so the NetCDF writer is active:
 
 ```bash
-mpiexecjl -n 4 julia --project examples/my_shell_run.jl
+GEODYNAMO_PROC_GRID=2x2 mpiexecjl -n 4 julia --project=. examples/my_shell_run.jl
 ```
 
 The field writer creates history files under `output/`, and the checkpoint
@@ -167,6 +167,8 @@ directory:
 simulation = Simulation(model; Δt = 1e-5, stop_time = 0.2, restart_from = "restart")
 run!(simulation)
 ```
+
+The [checkpoint guide](https://spectralfluid.github.io/GeoDynamo.jl/dev/io/#checkpoint-restart) includes a complete two-job example.
 
 For compositional convection, enable the composition equation and add matching
 boundary and initial conditions:
@@ -204,27 +206,20 @@ The inner core then evolves by magnetic diffusion and couples to the outer core 
 the inner-core boundary (continuity of the field and its radial derivative). Current
 scope: shell geometry, `CNAB2` timestepper, equal inner/outer conductivity.
 
-See the [boundary conditions documentation](https://subhk.github.io/GeoDynamo.jl/stable/boundary-conditions/)
+See the [boundary conditions documentation](https://spectralfluid.github.io/GeoDynamo.jl/stable/boundary-conditions/)
 for the full set of velocity, temperature, composition, and magnetic options.
 
 ## GPU Backend
 
-The rewritten solver path supports a first real GPU backend through SHTnsKit's
-CUDA transform path. This is currently a hybrid backend:
-
-- spherical harmonic analysis and synthesis run through the GPU path
-- radial operators, implicit solves, and most solver state remain CPU-backed
-
-To use it, load CUDA before creating the solver backend:
+GeoDynamo runs transforms, nonlinear terms and radial solves on a single GPU for spherical shells. Load `Metal` on Apple silicon with SHTnsKit 3, or `CUDA` on NVIDIA hardware.
 
 ```julia
-using GeoDynamo
-using CUDA
+using GeoDynamo, Metal
 
-grid = SphericalShellGrid(GPU(); nr = 64, lmax = 32)
+grid = SphericalShellGrid(GPU(); nr = 65, lmax = 32)
 model = GeodynamoModel(grid; include_magnetic = true)
-simulation = Simulation(model; Δt = 1e-5, stop_time = 0.1)
+simulation = Simulation(model; Δt = 1e-5, stop_time = 0.1, gpu_sync = :output)
+run!(simulation)
 ```
 
-If CUDA is not installed or no functional device is available, `architecture = :gpu`
-fails with an explicit GPU-availability error instead of silently falling back.
+Metal uses `Float32` for device fields and arithmetic. Host fields and radial matrix assembly use the model precision, which defaults to `Float64`. See the [GPU configuration and local installation instructions](https://spectralfluid.github.io/GeoDynamo.jl/dev/configuration/#gpu-backend).

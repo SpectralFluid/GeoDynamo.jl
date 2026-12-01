@@ -3,6 +3,8 @@
 # ================================================================================
 
 const CB3_GAMMA = (8.0 / 15.0, 5.0 / 12.0, 3.0 / 4.0)
+# Cumulative substage lengths from the companion Crank–Nicolson pair.
+const CB3_STAGE_END = (8 / 15, 2 / 3, 1.0)
 const CB3_ZETA = (0.0, -17.0 / 60.0, -5.0 / 12.0)
 # Companion Crank-Nicolson coefficients for the implicit (diffusion) operator L
 # of the Spalart-Moser-Rogers / Cavaglieri-Bewley IMEX-RK3. Substage k is
@@ -167,7 +169,7 @@ function _get_or_build_cb3_poloidal_split!(state::SolverState{T, <:AbstractArchi
         ball = state.parameters.geometry === :ball,
     )
     caches.cb3_poloidal_split[stage] = split
-    return split
+    return split::PoloidalSplitMatrices{T}
 end
 
 function _cb3_apply_scalar_stage!(state, field, key::Symbol, solve_step!, matrices,
@@ -406,16 +408,14 @@ end
     integrate_solver_cb3_step!(state)
 
 Advance one complete Cavaglieri-Bewley/Williamson 2N-storage IMEX-RK3 step.
-`solver_step!` computes the first nonlinear pass and topography correction
-before entering this function; substages 2 and 3 recompute them here.
+`solver_step!` computes the first nonlinear pass
+before entering this function; substages 2 and 3 recompute it here.
 """
 function integrate_solver_cb3_step!(state::SolverState)
     _cb3_invalidate_caches_if_dt_changed!(state)
     for stage in 1:3
-        stage == 1 || begin
-            compute_solver_nonlinear_terms!(state)
-            apply_solver_topography!(state)
-        end
+        stage == 1 || compute_solver_nonlinear_terms!(state)
+        prepare_solver_boundaries!(state, state.time + CB3_STAGE_END[stage] * state.parameters.timestep)
         _cb3_apply_stage!(state, stage, CB3_GAMMA[stage], CB3_ZETA[stage],
             CB3_ALPHA[stage], CB3_BETA[stage])
         _sync_solver_nonlinear_histories!(

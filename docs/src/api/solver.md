@@ -28,7 +28,7 @@ GeoDynamo
 ├── GPU Backend
 │   ├── register_gpu_backend!  # Install a backend implementation
 │   ├── with_gpu_backend       # Scoped backend override
-│   └── gpu_backend_loaded     # Inspect backend availability
+│   └── gpu_functional        # Check a loaded CUDA or Metal device
 │
 ├── I/O
 │   ├── write_fields!          # Output to NetCDF
@@ -36,8 +36,8 @@ GeoDynamo
 │   └── CheckpointWriter       # Scheduled checkpoint output
 │
 └── Transforms
-    ├── shtnskit_synthesis!    # Spectral → Physical
-    ├── shtnskit_analysis!     # Physical → Spectral
+    ├── shtnskit_synthesis_inplace! # Spectral → Physical
+    ├── shtnskit_analysis_inplace!  # Physical → Spectral
     └── get_shtnskit_version_info
 ```
 
@@ -58,6 +58,29 @@ GeoDynamo.set!
 GeoDynamo.fields
 GeoDynamo.prognostic_fields
 GeoDynamo.add_callback!
+```
+
+## Timesteppers
+
+The time integration guide gives the equations, the stage formulas and the measured Case 1 results. [Time integration](../timestepping.md)
+
+```@docs
+GeoDynamo.CNAB2
+GeoDynamo.ExponentialRungeKutta2
+GeoDynamo.ERK2
+GeoDynamo.RungeKutta3
+GeoDynamo.CB3
+```
+
+## Output and restart
+
+Attach writers to `Simulation` for scheduled field histories and restart files. GPU runs synchronize the fields before a scheduled write. [Saving and restarting a simulation](@ref checkpoint-restart) · [GPU programming](gpu.md)
+
+```@docs
+GeoDynamo.FieldWriter
+GeoDynamo.CheckpointWriter
+GeoDynamo.read_restart!
+GeoDynamo.write_restart!
 ```
 
 ## Lower-Level Solver API

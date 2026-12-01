@@ -37,19 +37,7 @@ function gpu_scalar_nonlinear!(nl_r, nl_i, s_r, s_i, u_r, u_θ, u_φ, config, d1
     #    recurrences are sinθ-weighted projections and were retired there).
     gtP = gpu_scratch_phys!(ws, Symbol(tag, :_gtP), eltype(u_r), arch, config, nr)
     gpP = gpu_scratch_phys!(ws, Symbol(tag, :_gpP), eltype(u_r), arch, config, nr)
-    # Pooled per-level staging (concrete dense → ::CuArray sphtor method fires).
-    S_k = gpu_scratch_complex!(ws, Symbol(tag, :_Sk), s_r, (spec_size[1], spec_size[2]))
-    T_k = gpu_scratch_complex!(ws, Symbol(tag, :_Tk), s_r, (spec_size[1], spec_size[2]))
-    fill!(T_k, zero(eltype(T_k)))            # zero toroidal input, reused per level
-    nlat, nlon = size(gtP.data, 1), size(gtP.data, 2)
-    gt_o = gpu_scratch!(ws, Symbol(tag, :_gto), gtP.data, (nlat, nlon))
-    gp_o = gpu_scratch!(ws, Symbol(tag, :_gpo), gtP.data, (nlat, nlon))
-    for k in 1:nr
-        @. S_k = complex(@view(s_r[:, :, k]), @view(s_i[:, :, k]))
-        _vector_synth_sphtor_into!(gt_o, gp_o, ws, sht, S_k, T_k)
-        gtP.data[:, :, k] .= gt_o
-        gpP.data[:, :, k] .= gp_o
-    end
+    _synthesize_tangential!(gtP.data, gpP.data, s_r, s_i, nothing, nothing, sht, ws, tag)
     ri = reshape(rinv, 1, 1, :)
     gtP.data .*= ri
     gpP.data .*= ri

@@ -3,11 +3,6 @@ include(joinpath(@__DIR__, "precompile_syntax.jl"))
 include(joinpath(@__DIR__, "loop_macro_static_checks.jl"))
 include(joinpath(@__DIR__, "pencil_decomposition_static_checks.jl"))
 include(joinpath(@__DIR__, "io_writer_static_checks.jl"))
-include(joinpath(@__DIR__, "velocity_boundary_static_checks.jl"))
-include(joinpath(@__DIR__, "magnetic_boundary_static_checks.jl"))
-include(joinpath(@__DIR__, "scalar_boundary_shared_static_checks.jl"))
-include(joinpath(@__DIR__, "temperature_boundary_static_checks.jl"))
-include(joinpath(@__DIR__, "composition_boundary_static_checks.jl"))
 using GeoDynamo
 
 const TEST_DIR = @__DIR__
@@ -243,6 +238,7 @@ additional_tests = (
     "r_dist_solenoidal_synthesis.jl",
     "poloidal_momentum_split.jl",
     "equation_consistency.jl",
+    "solver_boundary_equations.jl",
     "christensen_case1.jl",
     "lorentz_fresh_magnetic.jl",
     "shell_boundaries.jl",

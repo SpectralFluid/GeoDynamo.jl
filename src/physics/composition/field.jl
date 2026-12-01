@@ -102,7 +102,8 @@ mutable struct SHTnsCompositionField{
     advection_physical::PF
 
     # Boundary conditions
-    boundary_values::Matrix{T}         # [2, nlm] for ICB and CMB
+    boundary_values::Matrix{T}         # [2, nlm] real spectral wall data
+    boundary_values_imag::Matrix{T}
     bc_type_inner::Vector{Int}         # BC type for each mode at inner
     bc_type_outer::Vector{Int}         # BC type for each mode at outer
 
@@ -226,7 +227,7 @@ function create_shtns_composition_field(::Type{T}, config::C,
     return SHTnsCompositionField(
         composition, gradient, spectral, nonlinear, prev_nonlinear,
         work_spectral, work_physical, advection_physical,
-        boundary_values, bc_type_inner, bc_type_outer,
+        boundary_values, spectral.boundary_values_imag, bc_type_inner, bc_type_outer,
         nothing, bcs.BoundaryInterpolationCache(T), Ref(1),  # boundary condition fields
         l_factors, internal_sources, config,
         ∂r, ∂²r,
@@ -569,6 +570,7 @@ function set_composition_boundary_conditions!(𝔽::SHTnsCompositionField{T},
     # installer for the same slot. `:no_flux` means zero flux, which is the cleared row.
     T_ = eltype(𝔽.boundary_values)
     fill!(𝔽.boundary_values, zero(T_))
+    fill!(𝔽.boundary_values_imag, zero(T_))
     mean_mode = get_mode_index(𝔽.config, 0, 0)
     sqrt_4pi = sqrt(4 * convert(T_, π))
 

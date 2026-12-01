@@ -12,12 +12,15 @@ GeoDynamo.arch_zeros(g::GeoDynamo.GPU{CUDA.CUDABackend}, ::Type{T}, dims...) whe
     KernelAbstractions.zeros(g.backend, T, dims...)
 
 GeoDynamo.on_architecture(::GeoDynamo.GPU{CUDA.CUDABackend}, a) = Adapt.adapt(CUDA.CuArray, a)
+GeoDynamo._gpu_batch_sht(::CUDA.CuArray{T,3}) where {T<:Union{Float32,Float64}} = true
 
 default_backend() = CUDA.functional() ? CUDA.CUDABackend() : nothing
 
 function __init__()
+    available = CUDA.functional()
+    !available && GeoDynamo.gpu_backend_available() && return
     GeoDynamo.register_gpu_backend!(
-        available=CUDA.functional(),
+        available=available,
         device=:cuda,
         scalar_synthesis=(cfg, coeffs; real_output::Bool=true) ->
             SHTnsKit.gpu_synthesis_safe(

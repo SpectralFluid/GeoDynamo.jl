@@ -56,12 +56,12 @@ components to account for topographic coupling.
 - `config`: TopographyCouplingConfig with coupling parameters
 """
 function apply_velocity_topography_correction!(velocity_field, topography::TopographyData,
-        config::TopographyCouplingConfig)
+        config::TopographyCouplingConfig; workspaces = nothing)
     if !config.velocity_coupling || !config.enabled
         return nothing
     end
 
-    ε = config.epsilon
+    ε = typeof(topography.epsilon)(config.epsilon)
     gaunt = topography.gaunt_cache
 
     if gaunt === nothing
@@ -96,11 +96,11 @@ function apply_velocity_topography_correction!(velocity_field, topography::Topog
     p_cache = compute_boundary_derivative_cache(poloidal,
         velocity_field.∂r,
         velocity_field.∂²r,
-        velocity_field.domain)
+        velocity_field.domain; workspaces)
     t_cache = compute_boundary_derivative_cache(toroidal,
         velocity_field.∂r,
         velocity_field.∂²r,
-        velocity_field.domain)
+        velocity_field.domain; workspaces)
 
     # Apply corrections at ICB if topography defined
     if topography.icb !== nothing

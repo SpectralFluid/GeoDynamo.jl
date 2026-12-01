@@ -20,21 +20,7 @@ mutable struct Simulation{M, C, O}
     callbacks::C
     output_writers::O
     _wall_start::Float64
-    _gpu_state::Any         # cached device-state bundle (built lazily)
-    _gpu_erk2::Any          # cached ExponentialRungeKutta2 operator pack
-    _gpu_dt::Float64        # dt baked into _gpu_state (rebuild on change)
-    _gpu_sync::Symbol       # :every (host state synced per step) or :output (lazy)
-    _gpu_dirty::Bool        # device state ahead of the host mirror
-    # Host-side copies of the internal-source profiles baked into `_gpu_state`.
-    # Kept here, not read back from the bundle: `gpu_to_device` moves every array
-    # in the bundle, so on CUDA the baked vector lives on the device and diffing
-    # it against the host field would mean scalar indexing.
-    _gpu_src::NTuple{2, Union{Vector{Float64}, Nothing}}
-    # Host-side copies of the scalar boundary ENDPOINT values baked into `_gpu_state`
-    # (temperature, composition), for the same reason as `_gpu_src`: the bundle copies
-    # them at pack time and is rebuilt only on a Δt change, so a programmatic BC write
-    # mid-run would otherwise keep being integrated against the old wall values.
-    _gpu_bc::NTuple{2, Union{Matrix{Float64}, Nothing}}
+    _gpu::GPUExecution
 end
 
 _to_ordered(::Nothing, prefix::Symbol) = OrderedDict{Symbol, Any}()
@@ -138,18 +124,18 @@ passing both, neither, or a non-positive value throws an `ArgumentError`.
 `gpu` selects the dense device-state stepping path (`gpu_solver_step!` with a
 cached bundle): `:auto` (default) uses it when the model lives on a GPU
 architecture, `true` forces it (also valid on the CPU/Array backend), `false`
-disables it. The path supports CNAB2, ExponentialRungeKutta2, and RungeKutta3
-(insulating magnetic) — other
-configurations warn once and use the standard CPU stepping. The first step
-(and the first after a `Δt` change) runs on the CPU to bootstrap the CNAB2
-history — the device state is mirrored back to the host first, so a `Δt` change
-never discards device progress.
+disables it. Single-rank shells support CNAB2, ExponentialRungeKutta2, and RungeKutta3
+with insulating magnetic boundaries. A conducting inner core requires CNAB2.
+Metal device fields use Float32. Other configurations use CPU stepping with a
+warning. A fresh run takes its first step on the CPU. A restart with usable
+nonlinear history at the same `Δt` can immediately take a device step.
+Changing `Δt` synchronizes the current fields and takes a CPU step to
+initialize the new timestep.
 
 `gpu_sync` controls how often the host `SolverState` mirror is refreshed:
-`:every` (default) syncs after every device step; `:output` syncs lazily, only on
-iterations where an output writer or a field-reading callback actually fires (and
-unconditionally at the end of `run!`). Both give identical results; `:output` just
-skips device→host copies nothing would have read.
+`:every` (default) syncs after every device step. `:output` syncs when a writer
+or field-reading callback may need the fields and at the end of `run!`. Use
+[`sync_gpu_host!`](@ref) for a manual host read between individual steps.
 
 Schedules that can be evaluated without side effects — `IterationInterval` — are
 pre-queried exactly, so a writer on `IterationInterval(500)` costs one sync per 500
@@ -281,21 +267,11 @@ function Simulation(model::GeodynamoModel;
         callback_items,
         output_writer_items,
         0.0,
-        nothing,
-        nothing,
-        0.0,
-        gpu_sync,
-        false,
-        (nothing, nothing),
-        (nothing, nothing)
+        GPUExecution(gpu_sync)
     )
 end
 
-# Resolve the `gpu` Simulation kwarg: `:auto` enables the dense device-state
-# stepping path when the model lives on a GPU architecture; `true` forces it
-# (also useful on the CPU/Array backend); `false` disables it. The device path
-# supports CNAB2, ExponentialRungeKutta2, and RungeKutta3 (insulating magnetic) — anything else warns and
-# falls back to the standard CPU stepping.
+# An explicit true also enables the dense solver on host Arrays for parity tests.
 function _resolve_gpu_stepping(gpu, model, timestepper)
     resolved = if gpu === :auto
         model.state.backend.architecture isa GPU
@@ -305,60 +281,9 @@ function _resolve_gpu_stepping(gpu, model, timestepper)
         throw(ArgumentError("Simulation: gpu must be true, false, or :auto (got $gpu)"))
     end
     resolved || return false
-    if !(timestepper isa CNAB2 || timestepper isa ExponentialRungeKutta2 || timestepper isa RungeKutta3)
-        @warn "Simulation: the GPU stepping path supports CNAB2, ExponentialRungeKutta2, and RungeKutta3 only; " *
-              "using the CPU path" timestepper
-        return false
-    end
-    nprocs = get_nprocs()
-    if nprocs > 1
-        @warn "Simulation: the GPU stepping path is single-rank only (the device bundle " *
-              "is a whole-domain dense copy with no pencil awareness); using the CPU path" nprocs
-        return false
-    end
-    p = model.state.parameters
-    # The remaining `build_gpu_solver_state` scope limits (device_state.jl:368/373/378)
-    # are hard `error()`s, so they must be pre-screened here too. Under the default
-    # gpu = :auto on a CUDA machine the user never asked for the device path, and
-    # every one of these configurations runs fine on the CPU — so decline the GPU
-    # with a warning, exactly like the three limits below, instead of letting the
-    # run die at iteration 1 inside `_gpu_time_step!`.
-    if p.geometry !== :shell
-        @warn "Simulation: the GPU stepping path supports only :shell geometry " *
-              "(the device kernels hard-code the shell poloidal recovery and BC rows); " *
-              "using the CPU path" geometry = p.geometry
-        return false
-    end
-    if model.state.topography.config.enabled
-        @warn "Simulation: topography coupling is enabled but the GPU step path does " *
-              "not apply it (no GPU port of apply_solver_topography!); using the CPU path"
-        return false
-    end
-    let st = model.state
-        tdep = String[]
-        for (name, field) in (("temperature", st.fields.temperature),
-            ("velocity", st.fields.velocity),
-            ("magnetic", st.fields.magnetic),
-            ("composition", st.fields.composition))
-            _gpu_field_has_time_dependent_bc(field) && push!(tdep, name)
-        end
-        if !isempty(tdep)
-            @warn "Simulation: the GPU stepping path bakes boundary endpoint values at " *
-                  "pack time, so time-dependent boundary data would be silently frozen; " *
-                  "using the CPU path" fields = tdep
-            return false
-        end
-    end
-    if p.include_magnetic && p.magnetic_inner_bc !== :insulating
-        # A conducting inner core IS supported on the device, but only under CNAB2:
-        # gpu_magnetic_field_step! takes the packed admittance via its `ic` argument,
-        # whereas the ERK2 and RungeKutta3 device steps run their own magnetic update
-        # with no inner-core hook.
-        if p.magnetic_inner_bc === :conducting_inner_core && timestepper isa CNAB2
-            return true
-        end
-        @warn "Simulation: the GPU stepping path supports an insulating magnetic inner " *
-              "core, or a conducting one under CNAB2; using the CPU path" magnetic_inner_bc = p.magnetic_inner_bc timestepper
+    reason = _gpu_support_reason(model.state, timestepper)
+    if !isnothing(reason)
+        @warn "Simulation: $reason Using the CPU path."
         return false
     end
     return true
@@ -409,66 +334,22 @@ function time_step!(sim::Simulation)
     return sim
 end
 
-# One step on the dense device-state path (gpu_solver_step!) with the bundle
-# cached on the Simulation. The FIRST step (and the first step after a dt
-# change) runs on the CPU instead: it bootstraps the CNAB2 history exactly as
-# the reference path does, after which the device bundle is built from the
-# warmed state (the packed implicit matrices bake dt in, hence the rebuild).
-# After every device step the spectral state is synced back to the host
-# SolverState so callbacks, writers, diagnostics, and the clock stay live.
+# The cached device bundle uses factors for one timestep. A CPU step seeds
+# a new bundle unless a restart already supplies history at that timestep.
 function _gpu_time_step!(sim::Simulation)
     model = sim.model
     state = model.state
-    if sim._gpu_state === nothing || sim._gpu_dt != sim.dt
-        # The bootstrap step below runs on the HOST state, so under
-        # gpu_sync = :output the device must be mirrored back first — otherwise
-        # every step since the last sync is overwritten and the fields silently
-        # rewind while the clock keeps counting.
-        _gpu_sync_host!(sim)
-        # A continued run already has the previous nonlinear terms. Pack that
-        # state directly so its next step uses the same integrator as before.
-        resume_device = sim._gpu_state === nothing && state.is_initialized &&
-            state.step > 0 && sim.dt == state.parameters.timestep &&
-            (!_solver_uses_two_step_history(state.parameters.timestepper) ||
-             (!state.runtime.timestep_state.needs_ab2_bootstrap &&
-              state.runtime.timestep_state.previous_dt == sim.dt))
+    execution = sim._gpu
+    if execution.bundle === nothing || execution.dt != sim.dt
+        _validate_gpu_solver_state(state)
+        _sync_gpu_execution!(execution, state)
+        # A restart with valid history can go directly to its next device step.
+        resume_device = execution.bundle === nothing && _gpu_history_ready(state, sim.dt)
         resume_device || time_step!(model, sim.dt)
-        gst = build_gpu_solver_state(state)
-        erk = state.parameters.timestepper isa ExponentialRungeKutta2 ? build_gpu_erk2_state(state) : nothing
-        arch = state.backend.architecture
-        if !(arch isa CPU)
-            gst = gpu_to_device(gst, arch)
-            erk === nothing || (erk = gpu_to_device(erk, arch))
-        end
-        sim._gpu_state = gst
-        sim._gpu_erk2 = erk
-        sim._gpu_dt = sim.dt
-        sim._gpu_src = _gpu_source_snapshot(state)
-        sim._gpu_bc = _gpu_bc_snapshot(state)
+        execution = sim._gpu = GPUExecution(state, execution.sync)
         resume_device || return sim
     end
-    # The bundle bakes boundary endpoint values and the internal-source profiles
-    # at BUILD time and is only rebuilt on a Δt change, so the scope limits have
-    # to be re-checked here too — otherwise attaching time-dependent boundary data
-    # (or calling set_internal_heating!) mid-run is silently ignored while the
-    # builder docstring promises a loud rejection.
-    _gpu_assert_bundle_current(sim)
-    # Match the CPU convention: solver_step! (solver/mainloop.jl) bumps
-    # timestep_state.step BEFORE the physics, so anything reading it during a step
-    # sees the step being computed. Nothing on the device path reads it today —
-    # this keeps a future CPU-side hook inside the device loop from inheriting an
-    # off-by-one. `reset_solver_clock!` below sets the authoritative pair.
-    state.runtime.timestep_state.step = state.step + 1
-    # Three-way device-step dispatch; each gpu_*_solver_step! call is itself a
-    # dispatch barrier over the ::Any bundle. The host re-sync is deferred to
-    # the gpu_sync block below (PR #77 lazy mirror) — no unconditional sync here.
-    if state.parameters.timestepper isa ExponentialRungeKutta2
-        gpu_erk2_solver_step!(sim._gpu_state, sim._gpu_erk2)
-    elseif state.parameters.timestepper isa RungeKutta3
-        gpu_cb3_solver_step!(sim._gpu_state)
-    else
-        gpu_solver_step!(sim._gpu_state)
-    end
+    _advance_gpu!(execution, state)
     # Advance BOTH clocks. `runtime.timestep_state` is what get_current_simulation_time
     # (bcs/integration.jl) and the ERK2 diagnostics read; leaving it at the bootstrap
     # value makes them see a frozen time for the whole device run.
@@ -476,11 +357,8 @@ function _gpu_time_step!(sim::Simulation)
     reset_solver_clock!(state; time = state.time + sim.dt, step = state.step + 1)
     sync_clock!(model.clock, state)        # counters are host-side — no device read
     model.clock.last_dt = sim.dt
-    if sim._gpu_sync === :every || _gpu_host_read_pending(sim)
-        sync_gpu_state_to_cpu!(state, sim._gpu_state)
-        sim._gpu_dirty = false
-    else
-        sim._gpu_dirty = true
+    if execution.sync === :every || _gpu_host_read_pending(sim)
+        _sync_gpu_execution!(execution, state)
     end
     return sim
 end
@@ -590,10 +468,7 @@ end
 # Bring the host SolverState up to date with the device bundle (no-op when
 # already synced or when not on the GPU path).
 function _gpu_sync_host!(sim::Simulation)
-    if sim.gpu && sim._gpu_dirty && sim._gpu_state !== nothing
-        sync_gpu_state_to_cpu!(sim.model.state, sim._gpu_state)
-        sim._gpu_dirty = false
-    end
+    sim.gpu && _sync_gpu_execution!(sim._gpu, sim.model.state)
     return sim
 end
 
@@ -611,98 +486,6 @@ A no-op — not an error — when the mirror is already current, when no device
 bundle has been built yet, or on the CPU path.
 """
 sync_gpu_host!(sim::Simulation) = _gpu_sync_host!(sim)
-
-# Host-side copies of the internal-source profiles baked into the device bundle,
-# in the order (temperature, composition). `nothing` for a disabled field or one
-# with no source configured (which is what `sbundle` packs as `internal_source`).
-function _gpu_source_snapshot(st)
-    snap(field) = begin
-        field === nothing && return nothing
-        hasproperty(field, :internal_sources) || return nothing
-        src = field.internal_sources
-        all(iszero, src) ? nothing : collect(Float64, src)
-    end
-    return (snap(st.fields.temperature), snap(st.fields.composition))
-end
-
-# Host-side copies of the scalar boundary endpoint values baked into the device bundle,
-# in the order (temperature, composition). `sbundle` (gpu/device_state.jl) copies
-# `get_bc_vectors(field)` — i.e. `field.boundary_values` — at pack time, and
-# `gpu_implicit_solve_field!` re-plants those copies on every device step, whereas the
-# CPU path re-reads the live view each step. Only the scalar fields are snapshotted
-# because only `sbundle` bakes BC values; `vbundle` (velocity/magnetic) packs zeros.
-function _gpu_bc_snapshot(st)
-    snap(field) = begin
-        field === nothing && return nothing
-        hasproperty(field, :boundary_values) || return nothing
-        Matrix{Float64}(field.boundary_values)
-    end
-    return (snap(st.fields.temperature), snap(st.fields.composition))
-end
-
-# Whether a field's boundary endpoint values still match what was baked.
-function _gpu_bc_current(field, baked)
-    field === nothing && return true
-    hasproperty(field, :boundary_values) || return true
-    baked === nothing && return true
-    cur = field.boundary_values
-    size(cur) == size(baked) || return false
-    @inbounds for i in eachindex(baked)
-        cur[i] == baked[i] || return false
-    end
-    return true
-end
-
-# Whether a field's internal-source profile still matches what was baked. `baked
-# === nothing` means the bundle packed no source, so the field must still be all
-# zero for the device step to reproduce the CPU one.
-function _gpu_source_current(field, baked)
-    field === nothing && return true
-    hasproperty(field, :internal_sources) || return true
-    cur = field.internal_sources
-    baked === nothing && return all(iszero, cur)
-    length(cur) == length(baked) || return false
-    @inbounds for i in eachindex(baked)
-        cur[i] == baked[i] || return false
-    end
-    return true
-end
-
-# Re-assert the build-time scope limits against the CURRENT host state. Cheap:
-# four property lookups plus at most two nr-length scans per step.
-function _gpu_assert_bundle_current(sim::Simulation)
-    state = sim.model.state
-    _gpu_assert_static_bcs(state)
-    baked_t, baked_c = sim._gpu_src
-    _gpu_source_current(state.fields.temperature, baked_t) || error(
-        "GPU solver path: the temperature internal-source profile changed after the " *
-        "device bundle was built (e.g. set_internal_heating!). The bundle bakes the " *
-        "profile at pack time and is only rebuilt on a Δt change, so the device would " *
-        "keep integrating the old source. Rebuild the Simulation, or change the source " *
-        "before the first step.")
-    _gpu_source_current(state.fields.composition, baked_c) || error(
-        "GPU solver path: the composition internal-source profile changed after the " *
-        "device bundle was built. The bundle bakes the profile at pack time and is only " *
-        "rebuilt on a Δt change, so the device would keep integrating the old source. " *
-        "Rebuild the Simulation, or change the source before the first step.")
-    # `_gpu_assert_static_bcs` only rejects a time-dependent BoundaryConditionSet; a
-    # direct write to `boundary_values` (the programmatic BC surface, or set_*_bcs!)
-    # leaves the set static, so the endpoint VALUES have to be diffed as well. Without
-    # this the device kept re-planting the wall values baked at build time while the
-    # reported parameters and output metadata showed the new ones.
-    bc_t, bc_c = sim._gpu_bc
-    _gpu_bc_current(state.fields.temperature, bc_t) || error(
-        "GPU solver path: the temperature boundary endpoint values changed after the " *
-        "device bundle was built. The bundle bakes `boundary_values` at pack time and is " *
-        "only rebuilt on a Δt change, so the device would keep applying the old wall " *
-        "values. Rebuild the Simulation, or change the boundary values before the first step.")
-    _gpu_bc_current(state.fields.composition, bc_c) || error(
-        "GPU solver path: the composition boundary endpoint values changed after the " *
-        "device bundle was built. The bundle bakes `boundary_values` at pack time and is " *
-        "only rebuilt on a Δt change, so the device would keep applying the old wall " *
-        "values. Rebuild the Simulation, or change the boundary values before the first step.")
-    return nothing
-end
 
 # ================================================================================
 # run!

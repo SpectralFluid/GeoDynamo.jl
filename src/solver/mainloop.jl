@@ -36,7 +36,7 @@ function initialize_solver_state(::Type{T} = Float64;
 
     # Topography state stays separate from the core runtime so coupling can be
     # enabled, disabled, or swapped without rebuilding the spectral fields.
-    topography = create_solver_topography_state(T, params)
+    topography = create_solver_topography_state(T, params, backend.outer_core_domain)
     activate_solver_topography!(topography)
     fields = _collect_solver_fields(runtime, params)
 
@@ -84,9 +84,8 @@ Advance the rewritten solver by one timestep.
 The step order is:
 
 1. compute nonlinear terms
-2. apply topographic corrections
-3. apply the IMEX/ERK2 timestep update
-4. finalize time/step bookkeeping and diagnostics
+2. advance the timestep, sampling boundary data and applying topography at each stage
+3. finalize time/step bookkeeping and diagnostics
 """
 function solver_step!(state::SolverState{T, <:AbstractArchitecture}) where {T}
     state.is_initialized || initialize_solver_fields!(state)
@@ -97,13 +96,10 @@ function solver_step!(state::SolverState{T, <:AbstractArchitecture}) where {T}
     # Step 1: compute explicit nonlinear terms from the current fields.
     compute_solver_nonlinear_terms!(state)
 
-    # Step 2: apply boundary topography corrections before the implicit solve.
-    apply_solver_topography!(state)
-
-    # Step 3: advance one IMEX step using the existing kernels.
+    # The integrator imposes prescribed and topographic wall data at its stage times.
     apply_solver_implicit_step!(state)
 
-    # Step 4: update time, solver views, and phase change bookkeeping.
+    # Step 3: update time, solver views, and phase change bookkeeping.
     finalize_solver_step!(state, next_step)
     update_solver_icb_phase_change!(state)
     check_solver_health!(state)

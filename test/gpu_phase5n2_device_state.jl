@@ -149,7 +149,7 @@ end
     end
 
     @testset "GPU≈CPU full step on GPU [GPU-BOX]" begin
-        if !GeoDynamo.gpu_functional()
+        if !GeoDynamo.gpu_functional(:cuda)
             @test_skip "requires a functional CUDA GPU"
         else
             # Compare the CUDA device execution against the same dense GPU path

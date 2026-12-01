@@ -99,6 +99,44 @@ end
         @test_throws ArgumentError GeoDynamo.gpu_run!(gst, -1)
     end
 
+    @testset "CNAB2 cold start, output cadence and continuation [LOCAL]" begin
+        ref = build_small_cpu_state()
+        trial = build_small_cpu_state()
+        for st in (ref, trial)
+            GeoDynamo.initialize_solver_fields!(st)
+        end
+        calls = Int[]
+        GeoDynamo.gpu_run!(trial, 3; output_every = 1, output_fn = (_, i) -> push!(calls, i))
+        for _ in 1:3
+            GeoDynamo.solver_step!(ref)
+        end
+        @test calls == [1, 2, 3]
+        @test !trial.runtime.timestep_state.needs_ab2_bootstrap
+        @test trial.runtime.timestep_state.previous_dt == ref.runtime.timestep_state.previous_dt
+        GeoDynamo.solver_step!(trial)
+        GeoDynamo.solver_step!(ref)
+        @test trial.step == ref.step == 4
+        @test parent(trial.fields.velocity.poloidal.data_real) ≈
+            parent(ref.fields.velocity.poloidal.data_real) atol=GPU_LOCAL_ATOL rtol=GPU_LOCAL_RTOL
+    end
+
+    @testset "Float32 poloidal update preserves a balanced forcing" begin
+        p = GeoDynamo.SolverParameters(lmax=4, mmax=4, nr=17, nr_inner=4,
+            nlat=12, nlon=24, radial_bandwidth=3, include_magnetic=false)
+        st = GeoDynamo.initialize_solver_state(Float64; params=p)
+        bundle = GeoDynamo.build_gpu_solver_state(st)
+        split = map(a -> Float32.(a), bundle.wsplit)
+        P = zeros(Float32, 5, 5, 17)
+        P[3, 2, 9] = 0.3f0   # compact support gives zero wall values and slopes
+        W, LW, result = similar(P), similar(P), similar(P)
+        GeoDynamo.gpu_batched_banded_matvec_perl!(W, P, split.dpol, bundle.bw)
+        GeoDynamo.gpu_batched_banded_matvec_perl!(LW, W, split.wlin, bundle.bw)
+        forcing = -LW
+        GeoDynamo.gpu_poloidal_wsplit_advance!(result, P, forcing, forcing, split,
+            Float32(bundle.inv_dt_vel), Float32(bundle.linear_weight), bundle.bw)
+        @test result == P
+    end
+
     @testset "gpu_run!(::SolverState) runs GPU + syncs back == CPU [LOCAL]" begin
         gpu_st = build_small_cpu_state(); GeoDynamo.solver_step!(gpu_st)
         ref_st = build_small_cpu_state(); GeoDynamo.solver_step!(ref_st)
@@ -147,7 +185,7 @@ end
     end
 
     @testset "GPU execution: device run + GPU≈CPU trajectory [GPU-BOX]" begin
-        if !GeoDynamo.gpu_functional()
+        if !GeoDynamo.gpu_functional(:cuda)
             @test_skip "requires a functional CUDA GPU"
         else
             st = build_small_cpu_state()

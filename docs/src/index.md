@@ -3,7 +3,7 @@
 **High-performance spherical-MHD solver for geodynamo and planetary-core simulations**
 
 [![Julia](https://img.shields.io/badge/Julia-1.10%2B-blue)](https://julialang.org)
-[![License](https://img.shields.io/badge/License-MIT-green)](https://github.com/subhk/GeoDynamo.jl/blob/main/LICENSE)
+[![Apache License 2.0](https://img.shields.io/badge/License-Apache%202.0-green)](https://github.com/SpectralFluid/GeoDynamo.jl/blob/main/LICENSE)
 
 ---
 
@@ -48,10 +48,13 @@ run!(simulation)
     SHTnsKit for fast spherical harmonics + pencil-decomposed finite differences for radial terms.
 
 !!! success "Multiple Time Integrators"
-    CNAB2 IMEX, exponential RK2 (`ExponentialRungeKutta2`), and third-order low-storage IMEX RK (`RungeKutta3`).
+    CNAB2 IMEX, exponential RK2 (`ExponentialRungeKutta2`), and three-stage low-storage IMEX RK (`RungeKutta3`).
 
 !!! success "Scalable MPI I/O"
-    Per-rank checkpoint/output with selectable precision (Float32/Float64) and NetCDF metadata.
+    All ranks write a shared NetCDF file at each scheduled output. A checkpoint restores the fields, simulation clock and multistep history. [Save and restart a simulation](@ref checkpoint-restart)
+
+!!! success "CPU and GPU execution"
+    CPU solvers support shells and full spheres. Single-rank shells can advance on an Apple GPU with Metal.jl or on an NVIDIA GPU with CUDA.jl. [GPU configuration](@ref gpu-backend) · [Case 1 benchmarks](@ref case1-benchmark)
 
 !!! success "Boundary Topography"
     Linearized non-spherical CMB/ICB boundaries with Gaunt tensor mode coupling.
@@ -150,13 +153,13 @@ GeoDynamo.jl builds on a robust stack of Julia packages:
                              │
                              ▼
                     ┌───────────────┐
-                    │   NetCDF.jl   │
+                    │ NCDatasets.jl │
                     │     (I/O)     │
                     └───────────────┘
 ```
 
 !!! note "Automatic Installation"
-    All dependencies are pulled in automatically via the package manifest. You only need a working MPI implementation and NetCDF C libraries at runtime.
+    Julia resolves the dependencies in `Project.toml`. Parallel NetCDF output uses the MPI-enabled HDF5 and NetCDF libraries selected for the Julia environment.
 
 ---
 
@@ -231,12 +234,15 @@ N_T = -\boldsymbol{u}\cdot\nabla T + Q_T
 
 ## Compatibility
 
-| Environment | Versions | Status |
-|:------------|:---------|:-------|
-| **Julia** | 1.10, 1.11 | Supported |
-| **Linux** | OpenMPI, MPICH | Tested in CI |
-| **macOS** | MPICH (Homebrew) | Tested in CI |
-| **Windows** | Microsoft MPI | Tested in CI |
+| Component | Supported configuration |
+|:----------|:------------------------|
+| Julia | 1.10 or later in the 1.x series |
+| CPU | Shell and ball geometries, on one or multiple MPI ranks |
+| SHTnsKit | 2.x from 2.0.3 onward, or 3.x |
+| Apple Metal | Single-rank shell, SHTnsKit 3 and Metal.jl 1.x from 1.11, with Float32 device fields |
+| NVIDIA CUDA | Single-rank shell, CUDA.jl 5.x |
+
+The [developer guide](developer.md#CI-Matrix) lists the operating systems and Julia versions exercised by CI.
 
 ---
 
@@ -248,7 +254,7 @@ If GeoDynamo.jl supports your research, please cite:
 @software{geodynamo_jl,
   author = {Kar, Subhajit},
   title  = {GeoDynamo.jl: Spherical-MHD Solver for Planetary Cores},
-  url    = {https://github.com/subhk/GeoDynamo.jl},
+  url    = {https://github.com/SpectralFluid/GeoDynamo.jl},
   year   = {2024}
 }
 ```
@@ -256,4 +262,4 @@ If GeoDynamo.jl supports your research, please cite:
 ---
 
 !!! tip "Get Involved"
-    Community feedback via [GitHub Issues](https://github.com/subhk/GeoDynamo.jl/issues) and PRs is the fastest way to expand physics modules and add diagnostic hooks!
+    Community feedback via [GitHub Issues](https://github.com/SpectralFluid/GeoDynamo.jl/issues) and PRs is the fastest way to expand physics modules and add diagnostic hooks!

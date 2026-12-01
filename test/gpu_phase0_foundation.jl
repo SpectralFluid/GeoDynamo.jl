@@ -29,7 +29,7 @@ import KernelAbstractions
 
     @testset "GPU physical field allocation [GPU-BOX]" begin
         cfg = GeoDynamo.create_shtnskit_config(lmax = 8, mmax = 8, nlat = 16, nlon = 32, nr = 4)
-        if !GeoDynamo.gpu_functional()
+        if !GeoDynamo.gpu_functional(:cuda)
             @test_skip "requires a functional CUDA GPU"
         else
             f = GeoDynamo.allocate_gpu_physical_field(Float64, GPU(), cfg, 4)
@@ -42,7 +42,7 @@ import KernelAbstractions
 
     @testset "GPU spectral field allocation [GPU-BOX]" begin
         cfg = GeoDynamo.create_shtnskit_config(lmax = 8, mmax = 8, nlat = 16, nlon = 32, nr = 4)
-        if !GeoDynamo.gpu_functional()
+        if !GeoDynamo.gpu_functional(:cuda)
             @test_skip "requires a functional CUDA GPU"
         else
             f = GeoDynamo.allocate_gpu_spectral_field(ComplexF64, GPU(), cfg, 4)
@@ -56,7 +56,7 @@ import KernelAbstractions
 
     @testset "host<->device field roundtrip (Phase-0 gate) [GPU-BOX]" begin
         cfg = GeoDynamo.create_shtnskit_config(lmax = 8, mmax = 8, nlat = 16, nlon = 32, nr = 4)
-        if !GeoDynamo.gpu_functional()
+        if !GeoDynamo.gpu_functional(:cuda)
             @test_skip "requires a functional CUDA GPU"
         else
             # physical

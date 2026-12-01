@@ -54,8 +54,8 @@ end
 # Empty (l < m) modes are skipped. No degree is special-cased: the l=0 NN gauge
 # pin belongs to the steady conductive solve, not to the time-stepping operator.
 @kernel function _erk2_bc_kernel!(X, b::Int, kind::Int32, @Const(stencil),
-        r_inv::Float64, l_sign::Float64, use_l_corr::Bool, fixed_corr::Float64,
-        @Const(val), ptol::Float64, nr::Int)
+        r_inv, l_sign, use_l_corr::Bool, fixed_corr,
+        @Const(val), ptol, nr::Int)
     li, mi = @index(Global, NTuple)
     T = eltype(X)
     l = li - 1
@@ -136,35 +136,15 @@ function _gpu_erk2_recover_P!(P, V, wsplit, rec, mass_coeff, bw::Int, ws, tag::S
     Wv[:, :, 1] .= zero(T); Wv[:, :, nr] .= zero(T)
     Pt = gpu_scratch!(ws, Symbol(tag, :_Pt), P)
     gpu_batched_banded_solve!(Pt, Wv, wsplit.plu, bw)
-    nl_, nm_ = size(P, 1), size(P, 2)
-    rho1 = gpu_scratch!(ws, Symbol(tag, :_r1), P, (nl_, nm_))
-    rho2 = gpu_scratch!(ws, Symbol(tag, :_r2), P, (nl_, nm_))
-    dprod = gpu_scratch!(ws, Symbol(tag, :_dp), P)
-    dprod .= Pt .* reshape(wsplit.d1_inner, 1, 1, :)
-    sum!(reshape(rho1, nl_, nm_, 1), dprod)
-    dprod .= Pt .* reshape(wsplit.d1_outer, 1, 1, :)
-    sum!(reshape(rho2, nl_, nm_, 1), dprod)
     M = half ? rec.Mh : rec.Mf
     h1 = half ? rec.h1h : rec.h1f
     h2 = half ? rec.h2h : rec.h2f
-    M11 = reshape(@view(M[1, 1, :]), :, 1); M12 = reshape(@view(M[1, 2, :]), :, 1)
-    M21 = reshape(@view(M[2, 1, :]), :, 1); M22 = reshape(@view(M[2, 2, :]), :, 1)
-    a1 = gpu_scratch!(ws, Symbol(tag, :_a1), P, (nl_, nm_))
-    a2 = gpu_scratch!(ws, Symbol(tag, :_a2), P, (nl_, nm_))
-    @. a1 = (-rho1 * M22 + rho2 * M12) / (M11 * M22 - M12 * M21 + T((M11 * M22 - M12 * M21) == 0))
-    @. a2 = (-rho2 * M11 + rho1 * M21) / (M11 * M22 - M12 * M21 + T((M11 * M22 - M12 * M21) == 0))
-    h1r = reshape(h1, size(h1, 1), 1, nr)
-    h2r = reshape(h2, size(h2, 1), 1, nr)
-    @. P = Pt + a1 * h1r + a2 * h2r   # Pt local var (pooled buffer) — safe
-    P[1, :, :] .= zero(T)
-    return P
+    return _gpu_correct_poloidal_endpoints!(P, Pt, wsplit.d1_inner, wsplit.d1_outer, M, h1, h2)
 end
 
-# One full nonlinear pass on the CURRENT spectral state of `state`, mirroring
-# compute_solver_nonlinear_terms!: fresh T/C → velocity nl (with the CURRENT
-# lagged B/J buffers) → refresh B/J buffers from the current magnetic spec →
-# magnetic nl → scalar nls. Writes the per-field nl arrays into `out`
-# (NamedTuple of preallocated arrays) and updates state.B_*/J_*/T_phys/C_phys.
+# Evaluate each nonlinear term from the same stage state. The velocity,
+# magnetic field, current and scalars are synthesized once for the terms
+# that use them. Store the projected terms in the preallocated arrays in `out`.
 function _gpu_erk2_nonlinear_pass!(state, out)
     cfg = state.config; lmax = state.lmax; bw = state.bw
     v = state.velocity
@@ -209,25 +189,19 @@ function _gpu_erk2_nonlinear_pass!(state, out)
     end
 
     # velocity nonlinear with the FRESH B/J buffers
+    u = ph(:e_ur); uθ = ph(:e_ut); uφ = ph(:e_up)
     gpu_velocity_nonlinear!(out.vt_r, out.vt_i, out.vp_r, out.vp_i,
         v.tor.spec_r, v.tor.spec_i, v.pol.spec_r, v.pol.spec_i, cfg,
         state.nlops_vel.d1, state.nlops_vel.d2, state.nlops_vel.lfac,
         state.nlops_vel.rinv, state.nlops_vel.rinv2, state.nlops_vel.rscale,
         state.nlops_vel.sinθ, state.nlops_vel.cosθ, state.nlops_vel.mass_coeff, lmax, bw;
-        ws = ws, tag = :e_vnl,
+        ws, tag = :e_vnl, velocity_output = (u, uθ, uφ),
         T_phys = Tn.data, thermal_factor = state.thermal_factor, r_vec = state.r_vec,
         C_phys = Cn === nothing ? nothing : Cn.data,
         comp_factor = state.composition === nothing ? zero(eltype(v.tor.spec_r)) : state.comp_factor,
         J_r = Jrd, J_θ = Jθd, J_φ = Jφd,
         B_r = Brd, B_θ = Bθd, B_φ = Bφd,
         lorentz_coeff = state.lorentz_coeff)
-
-    # shared u for induction + scalar advection (current velocity spec)
-    u = ph(:e_ur); uθ = ph(:e_ut); uφ = ph(:e_up)
-    gpu_vector_spectral_to_physical!(u, uθ, uφ, spec(v.tor.spec_r, v.tor.spec_i),
-        spec(v.pol.spec_r, v.pol.spec_i), cfg,
-        state.nlops_vel.lfac, state.nlops_vel.rscale, state.nlops_vel.d1, state.nlops_vel.rinv, bw;
-        ws, tag = :e_us)
 
     if state.magnetic !== nothing
         m = state.magnetic
@@ -236,7 +210,7 @@ function _gpu_erk2_nonlinear_pass!(state, out)
             u.data, uθ.data, uφ.data, cfg,
             state.nlops_mag.d1, state.nlops_mag.d2, state.nlops_mag.lfac,
             state.nlops_mag.rinv, state.nlops_mag.rinv2, state.nlops_mag.rscale, lmax, bw;
-            ws, tag = :e_mnl)
+            ws, tag = :e_mnl, magnetic_phys = (Brd, Bθd, Bφd))
     end
 
     gpu_scalar_nonlinear!(out.t_r, out.t_i, state.temperature.spec_r, state.temperature.spec_i,

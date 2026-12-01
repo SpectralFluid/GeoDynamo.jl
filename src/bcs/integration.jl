@@ -58,6 +58,7 @@ function initialize_boundary_conditions!(𝔽, field_type::FieldType)
         fill!(𝔽.bc_type_inner, Int(DIRICHLET))
         fill!(𝔽.bc_type_outer, Int(DIRICHLET))
         fill!(𝔽.boundary_values, zero(eltype(𝔽.boundary_values)))
+        fill!(𝔽.boundary_values_imag, zero(eltype(𝔽.boundary_values_imag)))
 
     elseif field_type == VELOCITY || field_type == MAGNETIC
         # Vector fields - validate toroidal and poloidal components
@@ -280,6 +281,7 @@ function copy_boundary_conditions!(dest_𝔽, src_𝔽, field_type::FieldType)
         if hasfield(typeof(src_𝔽), :boundary_values) &&
            hasfield(typeof(dest_𝔽), :boundary_values)
             dest_𝔽.boundary_values .= src_𝔽.boundary_values
+            dest_𝔽.boundary_values_imag .= src_𝔽.boundary_values_imag
         end
 
         if hasfield(typeof(src_𝔽), :bc_type_inner) &&
@@ -340,6 +342,7 @@ function reset_boundary_conditions!(𝔽, field_type::FieldType)
     if field_type == TEMPERATURE || field_type == COMPOSITION
         if hasfield(typeof(𝔽), :boundary_values)
             fill!(𝔽.boundary_values, zero(eltype(𝔽.boundary_values)))
+            fill!(𝔽.boundary_values_imag, zero(eltype(𝔽.boundary_values_imag)))
         end
 
     elseif field_type == VELOCITY || field_type == MAGNETIC
@@ -473,32 +476,7 @@ in the field's `boundary_values` matrix, along with setting BC types.
 - `time`: Current simulation time (for time-dependent boundaries)
 """
 function apply_temperature_boundaries!(temp_field, pbs::ProgrammaticBoundarySet; time = 0.0)
-    cfg = temp_field.config
-
-    # Store the boundary condition set on the field
-    temp_field.boundary_condition_set = pbs.boundary_set
-
-    # Set BC types for all modes
-    fill!(temp_field.bc_type_inner, Int(pbs.inner_bc_type))
-    fill!(temp_field.bc_type_outer, Int(pbs.outer_bc_type))
-
-    # Programmatic boundaries are authored in physical space, but the solver
-    # consumes spectral boundary rows. The transform happens once here so the
-    # timestep path can stay entirely in spectral storage.
-    # Transform inner boundary from physical to spectral
-    inner_coeffs = shtns_physical_to_spectral(pbs.boundary_set.inner_boundary.values, cfg)
-    nlm = min(length(inner_coeffs), size(temp_field.boundary_values, 2))
-    for idx in 1:nlm
-        temp_field.boundary_values[1, idx] = inner_coeffs[idx]
-    end
-
-    # Transform outer boundary from physical to spectral
-    outer_coeffs = shtns_physical_to_spectral(pbs.boundary_set.outer_boundary.values, cfg)
-    for idx in 1:nlm
-        temp_field.boundary_values[2, idx] = outer_coeffs[idx]
-    end
-
-    return temp_field
+    return _apply_programmatic_scalar_boundaries!(temp_field, pbs, time)
 end
 
 """
@@ -508,31 +486,14 @@ Apply programmatic composition boundary conditions to a composition field.
 Same interface as `apply_temperature_boundaries!`.
 """
 function apply_composition_boundaries!(comp_field, pbs::ProgrammaticBoundarySet; time = 0.0)
-    cfg = comp_field.config
+    return _apply_programmatic_scalar_boundaries!(comp_field, pbs, time)
+end
 
-    # Store the boundary condition set on the field
-    comp_field.boundary_condition_set = pbs.boundary_set
-
-    # Set BC types for all modes
-    fill!(comp_field.bc_type_inner, Int(pbs.inner_bc_type))
-    fill!(comp_field.bc_type_outer, Int(pbs.outer_bc_type))
-
-    # Composition follows the same physical-to-spectral embedding path as
-    # temperature so the implicit solve sees one consistent boundary format.
-    # Transform inner boundary from physical to spectral
-    inner_coeffs = shtns_physical_to_spectral(pbs.boundary_set.inner_boundary.values, cfg)
-    nlm = min(length(inner_coeffs), size(comp_field.boundary_values, 2))
-    for idx in 1:nlm
-        comp_field.boundary_values[1, idx] = inner_coeffs[idx]
-    end
-
-    # Transform outer boundary from physical to spectral
-    outer_coeffs = shtns_physical_to_spectral(pbs.boundary_set.outer_boundary.values, cfg)
-    for idx in 1:nlm
-        comp_field.boundary_values[2, idx] = outer_coeffs[idx]
-    end
-
-    return comp_field
+function _apply_programmatic_scalar_boundaries!(field, pbs, time)
+    field.boundary_condition_set = pbs.boundary_set
+    fill!(field.bc_type_inner, Int(pbs.inner_bc_type))
+    fill!(field.bc_type_outer, Int(pbs.outer_bc_type))
+    return _set_scalar_wall_spectra!(field, pbs.boundary_set, time)
 end
 
 export initialize_boundary_conditions!, apply_boundary_conditions!

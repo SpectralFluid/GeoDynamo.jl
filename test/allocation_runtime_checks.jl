@@ -102,20 +102,15 @@ end
     end
 
     # --- A3. Scalar transforms minimise the cross-rank collective count --------
-    @testset "scalar transforms issue one batched θ_comm spectral collective (#6)" begin
-        # Phase-3 DistTransposePlan path: each scalar transform performs exactly ONE
-        # θ_comm m-axis redistribution (synthesis: Allgatherv in spec_storage_to_solve!;
-        # analysis: Allgatherv in solve_to_spec_storage!), batched over ALL radial
-        # levels (independent of nr).  The heavy Legendre/FFT work is θ-distributed
-        # inside dist_synthesis!/dist_analysis! and is NOT counted here.  No full-grid
-        # gather and no per-radial-level collective occur.
+    @testset "scalar transforms only redistribute distributed spectra" begin
+        expected = GeoDynamo.get_nprocs() == 1 ? 0 : 1
         GeoDynamo._SCALAR_GATHER_REDUCE_COUNT[] = 0
         GeoDynamo.scalar_spectral_to_physical!(temp_field.spectral, temp_field.temperature)
-        @test GeoDynamo._SCALAR_GATHER_REDUCE_COUNT[] == 1
+        @test GeoDynamo._SCALAR_GATHER_REDUCE_COUNT[] == expected
 
         GeoDynamo._SCALAR_GATHER_REDUCE_COUNT[] = 0
         GeoDynamo.scalar_physical_to_spectral!(temp_field.temperature, temp_field.spectral)
-        @test GeoDynamo._SCALAR_GATHER_REDUCE_COUNT[] == 1
+        @test GeoDynamo._SCALAR_GATHER_REDUCE_COUNT[] == expected
     end
 
     # --- B. Caches reuse rather than rebuild -----------------------------------
@@ -233,6 +228,10 @@ end
     end
 
     @testset "hot calls are type-inferable" begin
+        # Both construction and retrieval must infer the split type in the RK3 mode loop.
+        bc = GeoDynamo._velocity_bc_code(state.parameters.velocity_bcs)
+        split = @inferred GeoDynamo._get_or_build_cb3_poloidal_split!(state, 1, GeoDynamo.CB3_BETA[1], bc)
+        @test split === (@inferred GeoDynamo._get_or_build_cb3_poloidal_split!(state, 1, GeoDynamo.CB3_BETA[1], bc))
         # NB: `mode_index` itself infers to Any (its cache-table local is a
         # Union) — but it is no longer on the gradient hot path (#1 precomputes
         # the (l±1,m) neighbours), so the gradient call below is what matters.

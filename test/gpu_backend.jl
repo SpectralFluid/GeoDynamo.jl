@@ -82,7 +82,7 @@ import KernelAbstractions
 
     @testset "GeodynamoModel preserves grid GPU backend [GPU]" begin
         if !GeoDynamo.gpu_functional()
-            @test_skip "requires a functional CUDA GPU"
+            @test_skip "requires a functional GPU backend"
         else
             grid = SphericalShellGrid(GPU(); lmax = 4, nr = 4)
             model = GeodynamoModel(grid; include_composition = false)

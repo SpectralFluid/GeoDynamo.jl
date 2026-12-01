@@ -1,15 +1,22 @@
 # Initial Conditions
 
 !!! tip "Looking for the how-to guide?"
-    This page is the auto-generated reference for the internal
-    `InitialConditions` module. For setting up initial conditions with the
-    public API (`set!`, `RandomPerturbation`, `AnalyticIC`, direct values),
-    see the [Initial Conditions guide](../initial-conditions.md).
+    For working examples of `set!`, direct values, named patterns and NetCDF field files, see the [Initial Conditions guide](../initial-conditions.md).
 
-The `InitialConditions` module provides the low-level helpers behind the
-public IC API.
+## Field initializers
 
-## At a Glance
+Pass these descriptors to `set!` or the model's `initial_conditions` keyword.
+
+```@docs
+GeoDynamo.RandomPerturbation
+GeoDynamo.AnalyticIC
+GeoDynamo.FileIC
+GeoDynamo.ZeroIC
+```
+
+## InitialConditions module
+
+The `InitialConditions` module implements the lower-level operations used by these descriptors.
 
 ```
 GeoDynamo.InitialConditions

@@ -43,12 +43,12 @@ Apply topography corrections to thermal boundary conditions.
 function apply_thermal_topography_correction!(
         temperature_field, topography::TopographyData,
         config::TopographyCouplingConfig;
-        T_cond::Union{Function, Nothing} = nothing)
+        T_cond::Union{Function, Nothing} = nothing, workspaces = nothing)
     if !config.thermal_coupling || !config.enabled
         return nothing
     end
 
-    ε = config.epsilon
+    ε = typeof(topography.epsilon)(config.epsilon)
     gaunt = topography.gaunt_cache
 
     if gaunt === nothing
@@ -71,12 +71,13 @@ function apply_thermal_topography_correction!(
                temperature_field.bc_type_inner : spectral.bc_type_inner
     bc_outer = hasfield(typeof(temperature_field), :bc_type_outer) ?
                temperature_field.bc_type_outer : spectral.bc_type_outer
-    bv = hasfield(typeof(temperature_field), :boundary_values) ?
-         temperature_field.boundary_values : spectral.boundary_values
+    wall_field = hasproperty(temperature_field, :boundary_values) ? temperature_field : spectral
+    bv, bv_imag = scalar_boundary_rows(wall_field)
 
     # Re-establish the un-corrected base before applying the (lagged) correction so
     # it does not compound across timesteps. See reset_boundary_to_base! (topography.jl).
     reset_boundary_to_base!(bv)
+    reset_boundary_to_base!(bv_imag)
 
     # Radial derivative metadata for accurate coupling terms
     ∂r = hasfield(typeof(temperature_field), :∂r) ?
@@ -91,7 +92,7 @@ function apply_thermal_topography_correction!(
         # Thermal coupling needs boundary derivatives of the perturbation field;
         # compute them once here so both ICB and CMB corrections can reuse the
         # same radial traces.
-        cache = compute_boundary_derivative_cache(spectral, ∂r, ∂²r, domain)
+        cache = compute_boundary_derivative_cache(spectral, ∂r, ∂²r, domain; workspaces)
     else
         @warn "Missing radial derivative metadata; skipping thermal topography coupling"
         return nothing
@@ -100,7 +101,7 @@ function apply_thermal_topography_correction!(
     # Apply corrections at ICB if topography defined
     if topography.icb !== nothing
         apply_thermal_correction_at_boundary!(
-            spectral, cache, bv, bc_inner, bc_outer,
+            spectral, cache, bv, bv_imag, bc_inner, bc_outer,
             topography.icb, gaunt, ε, config, INNER_BOUNDARY, T_cond
         )
     end
@@ -108,7 +109,7 @@ function apply_thermal_topography_correction!(
     # Apply corrections at CMB if topography defined
     if topography.cmb !== nothing
         apply_thermal_correction_at_boundary!(
-            spectral, cache, bv, bc_inner, bc_outer,
+            spectral, cache, bv, bv_imag, bc_inner, bc_outer,
             topography.cmb, gaunt, ε, config, OUTER_BOUNDARY, T_cond
         )
     end
@@ -121,7 +122,7 @@ end
 # ================================================================================
 
 """
-    apply_thermal_correction_at_boundary!(spectral, cache, boundary_values,
+    apply_thermal_correction_at_boundary!(spectral, cache, boundary_values, boundary_values_imag,
                                           bc_inner, bc_outer, topo_field,
                                           gaunt, ε, config, location, T_cond)
 
@@ -129,7 +130,7 @@ Apply thermal topography corrections at a specific boundary.
 """
 function apply_thermal_correction_at_boundary!(spectral,
         cache::Union{BoundaryDerivativeCache{T}, Nothing},
-        boundary_values::AbstractMatrix{T},
+        boundary_values::AbstractMatrix{T}, boundary_values_imag::AbstractMatrix{T},
         bc_inner::AbstractVector{Int},
         bc_outer::AbstractVector{Int},
         topo_field::TopographyField{T},
@@ -193,6 +194,7 @@ function apply_thermal_correction_at_boundary!(spectral,
             end
 
             bv[bc_row, lm_idx] -= ε * real(correction)
+            boundary_values_imag[bc_row, lm_idx] -= ε * imag(correction)
         end
     end
 

@@ -442,7 +442,7 @@ end
 
 """
     load_topography_from_file(filename::String, location::BoundaryLocation;
-                              radius::Union{Float64, Nothing}=nothing) -> TopographyField
+                              radius=nothing, precision=Float64) -> TopographyField
 
 Load topography from a NetCDF file.
 
@@ -452,7 +452,7 @@ Expected NetCDF structure:
 - Attributes: lmax, radius (optional)
 """
 function load_topography_from_file(filename::String, location::BoundaryLocation;
-        radius::Union{Float64, Nothing} = nothing)
+        radius::Union{Real, Nothing} = nothing, precision::Type{T} = Float64) where {T <: AbstractFloat}
     if !isfile(filename)
         throw(ArgumentError("Topography file not found: $filename"))
     end
@@ -462,12 +462,8 @@ function load_topography_from_file(filename::String, location::BoundaryLocation;
         # back as Int32; TopographyField's ctor requires Int — convert explicitly.
         lmax = haskey(ds.attrib, "lmax") ? Int(ds.attrib["lmax"]) : 32
 
-        # Read radius. Likewise coerce the (possibly Float32) attribute to Float64
-        # to match the TopographyField constructor.
-        r = radius !== nothing ? radius :
-            (haskey(ds.attrib, "radius") ? Float64(ds.attrib["radius"]) : 1.0)
-
-        field = TopographyField(lmax, lmax, r, location)
+        r = isnothing(radius) ? get(ds.attrib, "radius", 1.0) : radius
+        field = TopographyField{T}(lmax, lmax, T(r), location)
 
         # Read coefficients
         if haskey(ds, "h_real") && haskey(ds, "h_imag")

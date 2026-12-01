@@ -3,7 +3,8 @@ abstract type AbstractTimestepper end
 """
     CNAB2(; theta=0.5)
 
-Crank-Nicolson Adams-Bashforth second-order timestepper.
+Advance nonlinear terms with two-step Adams–Bashforth and diffusion with an
+implicit theta method. The default `theta=0.5` uses second-order Crank–Nicolson.
 """
 struct CNAB2 <: AbstractTimestepper
     implicit_theta::Float64
@@ -52,7 +53,8 @@ const EAB2 = ExponentialAdamsBashforth2
 """
     ExponentialRungeKutta2()
 
-Explicit second-order Runge-Kutta timestepper.
+Second-order exponential Runge–Kutta timestepper. Matrix functions advance
+the linear diffusion operator and a midpoint stage samples the nonlinear terms.
 """
 struct ExponentialRungeKutta2 <: AbstractTimestepper end
 
@@ -66,9 +68,9 @@ const ERK2 = ExponentialRungeKutta2
 """
     RungeKutta3()
 
-Cavaglieri-Bewley/Williamson 2N-storage third-order IMEX Runge-Kutta
-timestepper. Nonlinear terms are advanced with the three-stage low-storage RK3
-recurrence, while diffusion is solved implicitly at each substage.
+Three-stage low-storage IMEX Runge–Kutta timestepper. The explicit recurrence
+is third order for the nonlinear terms alone. Its companion Crank–Nicolson
+stages give second-order accuracy for problems that include diffusion.
 """
 struct RungeKutta3 <: AbstractTimestepper end
 

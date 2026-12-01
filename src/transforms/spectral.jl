@@ -137,8 +137,8 @@ mutable struct SHTnsBuffers
     disttranspose_mbridge::Union{Any, Nothing}     # _MBridge (concrete); built lazily on first transform
     p3_scalar_scratch::Union{Any, Nothing}         # NamedTuple (Alm/fspatial/solve)
     p3_vector_scratch::Union{Any, Nothing}         # NamedTuple (Slm/Tlm/Vr_alm/Vt/Vp/Vr/solve)
-    solenoidal_prof::Union{Vector{Float64}, Nothing}  # cached nr-scratch for solenoidal coupling
-    solenoidal_dpr::Union{Vector{Float64}, Nothing}
+    solenoidal_sum_real::Union{Vector{Float64}, Nothing}  # radial derivative sums across local degrees
+    solenoidal_sum_imag::Union{Vector{Float64}, Nothing}
 end
 
 """
@@ -572,7 +572,8 @@ function create_shtnskit_config(; lmax::Int, mmax::Int = lmax,
     if device isa Symbol
         selected = device === :auto ? gpu_backend_device() : device
         # Legacy device labels also work before a GPU extension is loaded.
-        backend = selected in (:cuda, :gpu) ? _gpu_default_backend() : nothing
+        backend = selected === :gpu ? _gpu_default_backend() :
+                  selected in (:cuda, :metal) ? _gpu_backend(selected) : nothing
         device = selected === :cpu ? CPU() : GPU(something(backend, selected))
     end
     buffers.transform_device = device

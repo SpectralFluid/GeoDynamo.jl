@@ -13,15 +13,22 @@ MPI.Initialized() || MPI.Init()
 # host sync, clock, callbacks).
 # =============================================================================
 
-function _dispatch_model()
+function _dispatch_model(; mhd = false)
     grid = GeoDynamo.SphericalShellGrid(GeoDynamo.CPU();
         lmax = 6, mmax = 6, nlat = 14, nlon = 28, nr = 8, nr_inner = 4)
     model = GeoDynamo.GeodynamoModel(grid; Ek = 1e-3, Ra = 1e5,
-        include_magnetic = false, include_composition = false)
+        include_magnetic = mhd, include_composition = mhd)
     # deterministic IC: conductive background + m=1 symmetry breaker
     GeoDynamo.set!(model; temperature = (r, θ, φ) -> (1 - r) + 1e-2 * sin(θ) * cos(φ))
+    if mhd
+        GeoDynamo.set!(model; magnetic = RandomPerturbation(amplitude = 1e-3, lmax = 2, seed = 13),
+            composition = (r, θ, φ) -> 0.01r * sin(θ) * sin(φ))
+    end
     return model
 end
+
+include(joinpath(@__DIR__, "gpu_entry_point_parity.jl"))
+test_gpu_entry_points(() -> _dispatch_model(; mhd = true), GeoDynamo.CPU())
 
 @testset "Simulation GPU stepping dispatch" begin
     NSTEPS = 4
@@ -40,7 +47,7 @@ end
         GeoDynamo.run!(gpu_sim)
         @test gpu_model.clock.iteration == NSTEPS
         @test gpu_model.clock.time ≈ cpu_model.clock.time
-        @test gpu_sim._gpu_state !== nothing          # bundle built + cached
+        @test gpu_sim._gpu.bundle !== nothing          # bundle built + cached
 
         cfg = cpu_model.state.backend.shtns_config
         nr = cpu_model.state.runtime.outer_core_domain.N
@@ -83,7 +90,7 @@ end
         @test gpu_sim.gpu == true
         GeoDynamo.run!(gpu_sim)
         @test gpu_model.clock.iteration == NSTEPS
-        @test gpu_sim._gpu_erk2 !== nothing           # ExponentialRungeKutta2 pack built + cached
+        @test gpu_sim._gpu.timestepper isa GeoDynamo.ExponentialRungeKutta2           # ExponentialRungeKutta2 pack built + cached
 
         cfg = cpu_model.state.backend.shtns_config
         nr = cpu_model.state.runtime.outer_core_domain.N
@@ -119,7 +126,7 @@ end
         b_sim = GeoDynamo.Simulation(b_model; Δt = 1e-4, stop_iteration = NSTEPS,
             gpu = true, gpu_sync = :output)
         GeoDynamo.run!(b_sim)
-        @test b_sim._gpu_dirty == false           # final state synced by run!
+        @test b_sim._gpu.dirty == false           # final state synced by run!
 
         cfg = a_model.state.backend.shtns_config
         nr = a_model.state.runtime.outer_core_domain.N
@@ -147,7 +154,7 @@ end
                 schedule = GeoDynamo.IterationInterval(1000), fields = [:temperature]),))
         for _ in 1:3; GeoDynamo.time_step!(sim); end     # 1 = CPU bootstrap, 2-3 device
         @test model.clock.iteration == 3
-        @test sim._gpu_dirty                             # writer never fired ⇒ no sync
+        @test sim._gpu.dirty                             # writer never fired ⇒ no sync
 
         # (b) a stateful schedule cannot be pre-queried without consuming the
         # firing, so it stays conservative and syncs every step.
@@ -156,7 +163,7 @@ end
             output_writers = (GeoDynamo.FieldWriter(scratch;
                 schedule = GeoDynamo.TimeInterval(1e9), fields = [:temperature]),))
         for _ in 1:3; GeoDynamo.time_step!(tsim); end
-        @test tsim._gpu_dirty == false
+        @test tsim._gpu.dirty == false
 
         # (c) nan_checker reads the host fields, so its OWN registered schedule
         # decides — not a hard-coded interval, and not its function identity.
@@ -166,9 +173,9 @@ end
             schedule = GeoDynamo.IterationInterval(2), name = :nan_checker_fast)
         GeoDynamo.time_step!(nsim)                       # 1: CPU bootstrap
         GeoDynamo.time_step!(nsim)                       # 2: device, 2 % 2 == 0 ⇒ sync
-        @test nsim._gpu_dirty == false
+        @test nsim._gpu.dirty == false
         GeoDynamo.time_step!(nsim)                       # 3: device, 3 % 2 != 0 ⇒ no sync
-        @test nsim._gpu_dirty
+        @test nsim._gpu.dirty
 
         # (d) the non-`Callback` diagnostic types carry schedules too
         # (EnergyDiagnostics / SolenoidalMonitor / SimulationProgress / HealthCheck)
@@ -178,7 +185,7 @@ end
             callbacks = (GeoDynamo.SimulationProgress(
                 schedule = GeoDynamo.IterationInterval(1000)),))
         for _ in 1:3; GeoDynamo.time_step!(dsim); end
-        @test dsim._gpu_dirty
+        @test dsim._gpu.dirty
     end
 
     @testset "Δt change re-syncs the host mirror before the bundle rebuild" begin
@@ -198,7 +205,7 @@ end
         model = _dispatch_model()
         sim = GeoDynamo.Simulation(model; Δt = dt1, gpu = true, gpu_sync = :output)
         for _ in 1:3; GeoDynamo.time_step!(sim); end
-        @test sim._gpu_dirty                      # host mirror is behind the device
+        @test sim._gpu.dirty                      # host mirror is behind the device
         sim.dt = dt2
         for _ in 1:3; GeoDynamo.time_step!(sim); end
         GeoDynamo.sync_gpu_host!(sim)
@@ -242,9 +249,9 @@ end
         model = _dispatch_model()
         sim = GeoDynamo.Simulation(model; Δt = 1e-4, gpu = true, gpu_sync = :output)
         for _ in 1:3; GeoDynamo.time_step!(sim); end
-        @test sim._gpu_dirty                       # host mirror is stale
+        @test sim._gpu.dirty                       # host mirror is stale
         @test GeoDynamo.sync_gpu_host!(sim) === sim
-        @test sim._gpu_dirty == false              # ...and now it is not
+        @test sim._gpu.dirty == false              # ...and now it is not
 
         # idempotent, and a no-op on the CPU path rather than an error
         @test GeoDynamo.sync_gpu_host!(sim) === sim
@@ -280,6 +287,38 @@ end
         for _ in 1:2; GeoDynamo.time_step!(sim2); end
         model2.state.fields.temperature.internal_sources .+= 1.0
         @test_throws ErrorException GeoDynamo.time_step!(sim2)
+    end
+
+    @testset "GPU eligibility is checked before bootstrap" begin
+        model = _dispatch_model()
+        model.state.topography.config.enabled = true
+        sim = @test_logs (:warn, r"Topography coupling") GeoDynamo.Simulation(model; Δt = 1e-4, gpu = true)
+        @test !sim.gpu
+        @test_throws "Topography coupling" GeoDynamo.gpu_run!(model.state, 1)
+        @test model.state.step == 0
+        @test model.state.time == 0
+    end
+
+    @testset "Packed GPU boundaries follow the active complex rows" begin
+        model = _dispatch_model()
+        field = model.temperature
+        nlm = field.config.nlm
+        GeoDynamo.bcs.store_bc_in_field!(field, GeoDynamo.bcs.SpectralBoundaryCoefficients(
+            zeros(2, nlm), zeros(2, nlm), nlm, "", :spectral))
+        sim = GeoDynamo.Simulation(model; Δt = 1e-4, timestepper = GeoDynamo.ExponentialRungeKutta2(), gpu = true)
+        GeoDynamo.time_step!(sim)
+        mode = GeoDynamo.get_mode_index(field.config, 1, 1)
+        # The loaded rows take precedence over the default field rows.
+        field.boundary_values[2, mode] = 1
+        GeoDynamo.time_step!(sim)
+        im = last(GeoDynamo.bcs.scalar_boundary_rows(field))
+        im[2, mode] += 1
+        @test_throws ErrorException GeoDynamo.time_step!(sim)
+        @test model.clock.iteration == 2
+        im[2, mode] -= 1
+        model.velocity.toroidal.boundary_values_imag[1, mode] += 1
+        @test_throws ErrorException GeoDynamo.time_step!(sim)
+        @test model.clock.iteration == 2
     end
 
     @testset ":auto is off on the CPU architecture" begin

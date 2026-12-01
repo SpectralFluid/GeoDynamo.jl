@@ -2,32 +2,6 @@
 # Boundary Derivative Cache Utilities
 # ================================================================================
 
-# Note: `numerics/banded_operators.jl` is loaded after `bcs` in the module.
-# hierarchy, so we keep a local banded-matrix apply here to avoid ordering issues.
-
-"""
-    __apply_∂r!(output, matrix, input)
-
-Local banded-matrix apply for derivative operators.
-"""
-function __apply_∂r!(output::Vector{T}, matrix, input::Vector{T}) where {T}
-    N = matrix.size
-    bandwidth = matrix.bandwidth
-
-    fill!(output, zero(T))
-
-    @inbounds for j in 1:N
-        for i in max(1, j - bandwidth):min(N, j + bandwidth)
-            band_row = bandwidth + 1 + i - j
-            if 1 <= band_row <= 2 * bandwidth + 1
-                output[i] += matrix.data[band_row, j] * input[j]
-            end
-        end
-    end
-
-    return output
-end
-
 """
     BoundaryDerivativeCache{T}
 
@@ -38,112 +12,90 @@ are expanded to negative m using conjugate symmetry.
 `config` is retained for compatibility with the field that produced the cache.
 Reads use the cache's canonical m-major layout directly.
 """
-struct BoundaryDerivativeCache{T <: AbstractFloat, C}
+struct BoundaryDerivativeCache{T <: AbstractFloat, C, V <: AbstractVector{Complex{T}}}
     lmax::Int
     mmax::Int
     nlm::Int
     config::C
-    value_inner::Vector{Complex{T}}
-    value_outer::Vector{Complex{T}}
-    d1_inner::Vector{Complex{T}}
-    d1_outer::Vector{Complex{T}}
-    d2_inner::Union{Vector{Complex{T}}, Nothing}
-    d2_outer::Union{Vector{Complex{T}}, Nothing}
+    value_inner::V
+    value_outer::V
+    d1_inner::V
+    d1_outer::V
+    d2_inner::Union{V, Nothing}
+    d2_outer::Union{V, Nothing}
 end
 
 
 function BoundaryDerivativeCache{T}(lmax::Int, mmax::Int, nlm::Int, config::C,
         value_inner, value_outer, d1_inner, d1_outer, d2_inner, d2_outer) where {T, C}
-    return BoundaryDerivativeCache{T, C}(
+    return BoundaryDerivativeCache{T, C, typeof(value_inner)}(
         lmax, mmax, nlm, config,
         value_inner, value_outer, d1_inner, d1_outer, d2_inner, d2_outer)
 end
 
-"""
-    compute_boundary_derivative_cache(field, ∂r, ∂²r, domain) -> BoundaryDerivativeCache
+function _boundary_derivative_workspace(config, ::Type{T}, second) where {T}
+    traces = zeros(Complex{T}, config.nlm, second ? 6 : 4)
+    cache = BoundaryDerivativeCache{T}(config.lmax, config.mmax, config.nlm, config,
+        view(traces, :, 1), view(traces, :, 2), view(traces, :, 3), view(traces, :, 4),
+        second ? view(traces, :, 5) : nothing, second ? view(traces, :, 6) : nothing)
+    return (traces, cache)
+end
 
-Compute boundary values and radial derivatives for all modes using the
-full radial profile (MPI-safe). This is expensive but avoids per-mode
-Allreduce inside tight coupling loops.
 """
-function compute_boundary_derivative_cache(field,
-        ∂r,
-        ∂²r,
-        domain)
-    nlm = field.config.nlm
-    lmax = field.config.lmax
-    mmax = field.config.mmax
-    nr = domain.N
+    compute_boundary_derivative_cache(field, ∂r, ∂²r, domain; workspaces=nothing)
 
-    # Infer element type from field data
+Compute the two boundary values and endpoint stencil derivatives. Each rank
+contributes its owned radial samples and modes to a single reduction.
+"""
+function compute_boundary_derivative_cache(field, ∂r, ∂²r, domain; workspaces = nothing)
     T = eltype(parent(field.data_real))
+    second = ∂²r !== nothing
+    work = if workspaces === nothing
+        _boundary_derivative_workspace(field.config, T, second)
+    else
+        w = get(workspaces, field, nothing)
+        if w === nothing || size(w[1]) != (field.config.nlm, second ? 6 : 4) || w[2].config !== field.config
+            w = workspaces[field] = _boundary_derivative_workspace(field.config, T, second)
+        end
+        w
+    end
+    return _fill_boundary_traces!(work, field, ∂r, ∂²r, domain.N)
+end
 
-    values_inner = zeros(Complex{T}, nlm)
-    values_outer = zeros(Complex{T}, nlm)
-    d1_inner = zeros(Complex{T}, nlm)
-    d1_outer = zeros(Complex{T}, nlm)
-    d2_inner = ∂²r === nothing ? nothing : zeros(Complex{T}, nlm)
-    d2_outer = ∂²r === nothing ? nothing : zeros(Complex{T}, nlm)
+@inline function _endpoint_derivative(re, im, slot, radial, row, op)
+    bw = op.bandwidth
+    value::Complex{eltype(re)} = 0
+    @inbounds for j in max(first(radial), row - bw):min(last(radial), row + bw)
+        k = j - first(radial) + 1
+        value += op.data[bw + 1 + row - j, j] * complex(re[slot, k], im[slot, k])
+    end
+    return value
+end
 
-    data_real = parent(field.data_real)
-    data_imag = parent(field.data_imag)
-    r_range = field.pencil.axes_local[3]
-
-    comm = get_comm()
-
-    # Gather every mode's radial profile in ONE collective (per real/imag) instead
-    # of 2·nlm per-mode Allreduces. Each rank fills only its owned modes' columns
-    # (zeros elsewhere) via local_spectral_storage_slot ownership (nothing ⇒ not
-    # held; the old `lm_idx in axes_local[1]` l-slot guard wrongly dropped all m>0
-    # modes), then SUM reconstructs the full set on every rank.
-    all_real = zeros(T, nr, nlm)
-    all_imag = zeros(T, nr, nlm)
-    @inbounds for lm_idx in 1:nlm
-        slot = local_spectral_storage_slot(field.config, lm_idx)
+function _fill_boundary_traces!(work, field, ∂r, ∂²r, nr)
+    traces, cache = work
+    fill!(traces, 0)
+    re, im = parent(field.data_real), parent(field.data_imag)
+    owned = field.pencil.axes_local[3]
+    local_nr = min(length(owned), size(re, 3), size(im, 3))
+    radial = first(owned):min(nr, first(owned) + local_nr - 1)
+    @inbounds for mode in 1:cache.nlm
+        slot = local_spectral_storage_slot(field.config, mode)
         slot === nothing && continue
-        gather_local_radial_profile!(view(all_real, :, lm_idx), view(all_imag, :, lm_idx),
-            data_real, data_imag, slot, r_range)
-    end
-    if MPI.Comm_size(comm) > 1
-        MPI.Allreduce!(all_real, MPI.SUM, comm)
-        MPI.Allreduce!(all_imag, MPI.SUM, comm)
-    end
-
-    gathered_real = zeros(T, nr)
-    gathered_imag = zeros(T, nr)
-    dprofile_real = zeros(T, nr)
-    dprofile_imag = zeros(T, nr)
-    d2profile_real = ∂²r === nothing ? zeros(T, 0) : zeros(T, nr)
-    d2profile_imag = ∂²r === nothing ? zeros(T, 0) : zeros(T, nr)
-
-    @inbounds for lm_idx in 1:nlm
-        # Copy the gathered column into the reused work vectors (__apply_∂r! needs
-        # a contiguous Vector, not a view).
-        for r_idx in 1:nr
-            gathered_real[r_idx] = all_real[r_idx, lm_idx]
-            gathered_imag[r_idx] = all_imag[r_idx, lm_idx]
-        end
-
-        values_inner[lm_idx] = complex(gathered_real[1], gathered_imag[1])
-        values_outer[lm_idx] = complex(gathered_real[nr], gathered_imag[nr])
-
-        __apply_∂r!(dprofile_real, ∂r, gathered_real)
-        __apply_∂r!(dprofile_imag, ∂r, gathered_imag)
-        d1_inner[lm_idx] = complex(dprofile_real[1], dprofile_imag[1])
-        d1_outer[lm_idx] = complex(dprofile_real[nr], dprofile_imag[nr])
-
-        if ∂²r !== nothing
-            __apply_∂r!(d2profile_real, ∂²r, gathered_real)
-            __apply_∂r!(d2profile_imag, ∂²r, gathered_imag)
-            d2_inner[lm_idx] = complex(d2profile_real[1], d2profile_imag[1])
-            d2_outer[lm_idx] = complex(d2profile_real[nr], d2profile_imag[nr])
+        for (side, row) in enumerate((1, nr))
+            if row in radial
+                k = row - first(radial) + 1
+                traces[mode, side] = complex(re[slot, k], im[slot, k])
+            end
+            traces[mode, 2 + side] = _endpoint_derivative(re, im, slot, radial, row, ∂r)
+            if ∂²r !== nothing
+                traces[mode, 4 + side] = _endpoint_derivative(re, im, slot, radial, row, ∂²r)
+            end
         end
     end
-
-    return BoundaryDerivativeCache{T}(lmax, mmax, nlm, field.config,
-        values_inner, values_outer,
-        d1_inner, d1_outer,
-        d2_inner, d2_outer)
+    comm = get_comm()
+    MPI.Comm_size(comm) > 1 && MPI.Allreduce!(traces, MPI.SUM, comm)
+    return cache
 end
 
 # Canonical m-major mode index of (l, m) for a full triangular layout

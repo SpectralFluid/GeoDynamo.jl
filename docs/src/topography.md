@@ -2,19 +2,29 @@
 
 This module implements linearized boundary topography effects for geodynamo simulations. Topography at the core-mantle boundary (CMB) and inner-core boundary (ICB) introduces coupling between different spherical harmonic modes through Gaunt-type tensor integrals.
 
-!!! tip "Quick Start"
-    ```julia
-    using GeoDynamo
+## Configure a shell model
 
-    # Enable topography coupling
-    enable_topography!(epsilon = 0.01, velocity = true, magnetic = true)
+This single-rank CPU example writes a degree-two outer-boundary surface and loads it into a model. The surface coefficients describe the shape and `topography_epsilon` sets its overall amplitude.
 
-    # Check status
-    is_topography_enabled()  # returns true
+```@example topography
+using GeoDynamo
 
-    # Disable when needed
-    disable_topography!()
-    ```
+topo = GeoDynamo.bcs.topography
+surface = topo.create_spherical_harmonic_topography(2, 0, 1.0, 1.0,
+                                                    OUTER_BOUNDARY; lmax=2)
+mktempdir() do dir
+    path = joinpath(dir, "cmb.nc")
+    topo.save_topography_to_file(surface, path)
+    grid = SphericalShellGrid(CPU(); lmax=8, nr=17)
+    model = GeodynamoModel(grid; topography_enabled=true, topography_degree=2,
+                           topography_epsilon=0.01, ocb_topography_file=path)
+    sim = Simulation(model; Δt=1e-5, stop_iteration=1)
+    run!(sim)
+    sim.model.clock.iteration
+end
+```
+
+For a production run, keep the surface file with the model inputs. For an inner-boundary surface, use `INNER_BOUNDARY` and `icb_topography_file`. Each model gets its own coupling configuration from its constructor. The standalone correction routines can also use the module defaults set by `enable_topography!`.
 
 ---
 
@@ -42,6 +52,8 @@ where:
 - ``r_b`` is the reference spherical radius (CMB or ICB)
 - ``\varepsilon`` is a small dimensionless amplitude parameter
 - ``h_b(\theta, \phi)`` is the topography height function
+
+In a shell, the length unit is the shell thickness. For radius ratio ``\eta``, the solver takes ``r_i=\eta/(1-\eta)`` and ``r_o=1/(1-\eta)`` from the radial grid. A model uses these radii when loading a surface file. The displacement ``\varepsilon h_b`` uses the same length unit.
 
 The topography is expanded in spherical harmonics:
 
@@ -144,7 +156,7 @@ G^{(\times)}_{\ell m, \ell' m', LM} = \int Y_\ell^{m*} \hat{r} \cdot (\nabla_H Y
 The velocity field is decomposed as:
 
 ```math
-\mathbf{u} = \nabla \times (\mathcal{T} \hat{r}) + \nabla \times \nabla \times (\mathcal{P} \hat{r})
+\mathbf{u} = -\nabla \times (r\mathcal{T} \hat{r}) + \nabla \times \nabla \times (\mathcal{P} \hat{r})
 ```
 
 ### Impermeability Condition
@@ -219,29 +231,30 @@ matching (interior potential field, ``P \propto r^{\ell+1}``):
 
 ### Dirichlet Condition (Fixed Temperature)
 
-For fixed temperature ``T_b`` at the boundary:
+For a prescribed wall temperature ``T_b``, Taylor expansion about the spherical grid boundary gives the value imposed on the evolved temperature field,
 
 ```math
-\boxed{\Theta_{\ell m}|_{r_b} + \varepsilon \sum G_{\ell m, \ell' m', LM} h_{LM} \partial_r \Theta_{\ell' m'}|_{r_b}
-      = [T_b - T_{cond}(r_b)]_{\ell m} - \varepsilon \sum h_{LM} G_{\ell m,00,LM} \partial_r T_{cond}}
+T(r_b)=T_b-\varepsilon h_b\,\partial_r T(r_b).
 ```
+
+The code evaluates the product in spherical harmonics and keeps both its cosine and sine components.
 
 ### Neumann Condition (Fixed Heat Flux)
 
-For fixed heat flux ``q_b``:
+Let ``g_b`` denote the prescribed radial derivative, the value passed to `FixedFlux`. With ``\nabla_\Omega`` denoting the angular gradient on the unit sphere, the corrected boundary row is
 
 ```math
-\boxed{\partial_r \Theta_{\ell m}
- - \varepsilon \sum h_{LM} G^{(\nabla)}_{\ell m,\ell' m',LM} \Theta_{\ell' m'}
- + \varepsilon \sum h_{LM} G_{\ell m,\ell' m',LM} \partial_{rr} \Theta_{\ell' m'}
- = -q_{b,\ell m}/k}
+\partial_r T(r_b)=g_b
++\frac{\varepsilon}{r_b^2}\nabla_\Omega h_b\cdot\nabla_\Omega T(r_b)
+-\varepsilon h_b\,\partial_{rr}T(r_b).
 ```
+
 
 ---
 
 ## Stefan Condition for ICB Evolution
 
-The inner-core boundary can evolve due to phase change (solidification/melting).
+The standalone Stefan routines compute inner-core boundary motion from solidification and melting when given inner- and outer-core temperatures. The current `Simulation` driver evolves only the fluid temperature. Setting `stefan_enabled=true` allocates a Stefan state and emits a warning when the driver reaches the phase-change update. The boundary stays fixed during the run.
 
 ### Heat Balance at ICB
 
@@ -285,8 +298,9 @@ TopographyCouplingConfig(
 # Topography field
 TopographyField{T}(lmax, mmax, radius, location)
 
-# Combined ICB + CMB data
-TopographyData{T}(icb, cmb, gaunt_cache, epsilon)
+# Combined ICB and CMB data from packed spectral coefficients
+create_topography_data(; icb_coeffs, cmb_coeffs, icb_radius, cmb_radius,
+                       lmax, mmax, epsilon=0.01)
 
 # Gaunt tensor cache
 GauntTensorCache{T}(lmax_field, lmax_topo)
@@ -340,13 +354,13 @@ cmb_file = topo.load_topography_from_file("cmb_topo.nc", OUTER_BOUNDARY)
 # Apply all corrections during timestep
 apply_all_topography_corrections!(
     (velocity = vel_field, magnetic = mag_field, temperature = temp_field),
-    topo_data
+    topo_data; config=config
 )
 
 # Or apply individually
-apply_velocity_topography_correction!(vel_field, topo_data, config)
-apply_magnetic_topography_correction!(mag_field, topo_data, config)
-apply_thermal_topography_correction!(temp_field, topo_data, config)
+topo.apply_velocity_topography_correction!(vel_field, topo_data, config)
+topo.apply_magnetic_topography_correction!(mag_field, topo_data, config)
+topo.apply_thermal_topography_correction!(temp_field, topo_data, config)
 ```
 
 ---
@@ -363,7 +377,7 @@ apply_thermal_topography_correction!(temp_field, topo_data, config)
 | `include_topography_thermal` | Bool | `true` | Enable thermal corrections |
 | `include_topography_slope_terms` | Bool | `true` | Include ∇h terms |
 | `include_topography_shift_terms` | Bool | `true` | Include h shift terms |
-| `stefan_enabled` | Bool | `false` | Enable Stefan condition |
+| `stefan_enabled` | Bool | `false` | Allocate the Stefan state for ICB phase change |
 | `stefan_number` | Float64 | `1.0` | Stefan number |
 | `icb_topography_file` | String | `""` | ICB topography file |
 | `ocb_topography_file` | String | `""` | CMB topography file |

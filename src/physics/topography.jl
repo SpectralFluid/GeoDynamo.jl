@@ -15,7 +15,7 @@ function create_solver_topography_config(params::SolverParameters)
     )
 end
 
-function load_solver_topography_data(::Type{T}, params::SolverParameters) where {T}
+function load_solver_topography_data(::Type{T}, params::SolverParameters, ri, ro) where {T}
     # Topography files may still matter when explicit coupling is off, because
     # Stefan evolution and diagnostics can consume the same loaded surfaces.
     needs_topography = params.topography_enabled ||
@@ -33,7 +33,7 @@ function load_solver_topography_data(::Type{T}, params::SolverParameters) where 
         data.icb = TopographyAPI.load_topography_from_file(
             params.icb_topography_file,
             SOLVER_INNER_BOUNDARY;
-            radius = params.radius_ratio
+            radius = ri, precision = T
         )
     end
 
@@ -41,7 +41,7 @@ function load_solver_topography_data(::Type{T}, params::SolverParameters) where 
         data.cmb = TopographyAPI.load_topography_from_file(
             params.ocb_topography_file,
             SOLVER_OUTER_BOUNDARY;
-            radius = 1.0
+            radius = ro, precision = T
         )
     end
 
@@ -54,15 +54,24 @@ function load_solver_topography_data(::Type{T}, params::SolverParameters) where 
     return data
 end
 
-function create_solver_topography_state(::Type{T}, params::SolverParameters) where {T}
+function create_solver_topography_state(::Type{T}, params::SolverParameters,
+        domain = nothing) where {T}
+    # The shell uses its thickness as the length unit. The ball uses its radius.
+    if domain === nothing
+        ri = params.geometry === :shell ? params.radius_ratio / (1 - params.radius_ratio) : 0.0
+        ro = ri + 1.0
+    else
+        ri = params.geometry === :shell ? domain.r[1, 4] : 0.0
+        ro = domain.r[end, 4]
+    end
     config = create_solver_topography_config(params)
-    data = load_solver_topography_data(T, params)
+    data = load_solver_topography_data(T, params, ri, ro)
 
     stefan = nothing
     if params.stefan_enabled
         stefan = TopographyAPI.StefanState{T}(
             lmax = params.lmax,
-            ri = T(params.radius_ratio),
+            ri = T(ri),
             k_ic = T(params.inner_core_conductivity_ratio),
             k_oc = one(T),
             rho = one(T),
@@ -92,7 +101,8 @@ function apply_solver_topography!(state::SolverState)
     TopographyAPI.apply_all_topography_corrections!(
         state.fields,
         topo_data;
-        config = state.topography.config
+        config = state.topography.config,
+        workspaces = state.topography.derivative_workspaces
     )
 
     return state

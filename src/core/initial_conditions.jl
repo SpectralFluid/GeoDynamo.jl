@@ -163,9 +163,6 @@ function load_initial_conditions!(field, field_type::Symbol, file_path::String)
     println("Loading initial conditions from $file_path...")
 
     try
-        # Use NCDatasets or similar NetCDF library
-        # For now, implement a simple placeholder that would use NetCDF
-
         if field_type == :temperature
             load_temperature_initial_conditions!(field, file_path)
         elseif field_type == :magnetic

@@ -20,11 +20,10 @@
 
 using Pkg
 Pkg.activate(@__DIR__)
-Pkg.develop(PackageSpec(path=joinpath(@__DIR__, "..")))
+cd(@__DIR__) do
+    Pkg.develop(PackageSpec(path=".."))
+end
 Pkg.instantiate()
-
-# Ensure the local package is available without registering it
-pushfirst!(LOAD_PATH, joinpath(@__DIR__, ".."))
 
 using Documenter
 using GeoDynamo
@@ -45,6 +44,7 @@ pages = [
     "API Reference" => [
         "Overview"               => "api.md",
         "Solver & Timestep"      => "api/solver.md",
+        "GPU Programming"        => "api/gpu.md",
         "Physics & Fields"       => "api/fields.md",
         "Transforms & Spectral"  => "api/transforms.md",
         "Internals"              => "api/internals.md",
@@ -58,13 +58,13 @@ pages = [
 
 format = Documenter.HTML(;
     prettyurls = get(ENV, "CI", "false") == "true",
-    canonical = "https://subhk.github.io/GeoDynamo.jl/stable/",
+    canonical = "https://spectralfluid.github.io/GeoDynamo.jl/stable/",
     assets = [
         "assets/custom.css",
     ],
     size_threshold = 700 * 1024,  # Increased for large API reference
     size_threshold_warn = 600 * 1024,
-    search_size_threshold_warn = 600 * 1024,  # Search index ~554 KiB; quiet the warn
+    search_size_threshold_warn = 600 * 1024,
     # Show version selector with dev and stable
     ansicolor = true,
 )
@@ -75,7 +75,6 @@ makedocs(
     format = format,
     pages = pages,
     checkdocs = :exports,
-    warnonly = true,  # Don't fail on docstring warnings
 )
 
 if get(ENV, "CI", "false") == "true"
@@ -83,7 +82,7 @@ if get(ENV, "CI", "false") == "true"
     # - main branch → dev/
     # - tagged releases → stable/ and vX.Y.Z/
     deploydocs(
-        repo = "github.com/subhk/GeoDynamo.jl.git",
+        repo = "github.com/SpectralFluid/GeoDynamo.jl.git",
         devbranch = "main",
         push_preview = true,
         # Explicitly set versions to show in selector

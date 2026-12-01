@@ -64,8 +64,8 @@ A 3-array matching the **local** physical grid size `(nlat, nlon, nr)`
 (per-rank size under MPI):
 
 ```julia
-arr = zeros(model.grid.nlat, model.grid.nlon, model.grid.nr)
-arr[:, :, 1] .= 1.0          # hot inner boundary layer
+local_field = parent(model.temperature.temperature.data)
+arr = fill(0.5, size(local_field))
 set!(model; temperature = arr)
 ```
 
@@ -74,7 +74,7 @@ A wrong-size array throws an `ArgumentError` reporting both sizes.
 ### Why not velocity / magnetic?
 
 Vector fields are stored as toroidal–poloidal potentials
-(**u** = ∇×(T**r**) + ∇×∇×(P**r**)). A pointwise function `(r, θ, φ) -> value`
+using the convention in [Getting Started](getting-started.md). A pointwise function `(r, θ, φ) -> value`
 does not determine the two potentials, so direct values are rejected with an
 `ArgumentError`. Use the descriptors below instead.
 
@@ -120,11 +120,12 @@ AnalyticIC(pattern::Symbol; amplitude = 1.0, parameters...)
 
 | Field | Pattern | Extra keywords (defaults) | What it sets |
 |:------|:--------|:--------------------------|:-------------|
-| `temperature` | `:conductive` | — | linear profile `amplitude·(1 − r_frac)`, l=0 only |
+| `temperature` | `:conductive` | — | degree-zero conductive equilibrium set by the shell boundaries and source. A ball with no explicit heating uses `1 − r²`. |
 | `temperature` | `:hot_blob` | `r_center = 0.5`, `blob_width = 0.2` | conductive background + Gaussian radial bump (l=0) |
 | `magnetic` | `:dipole` | — | Earth-like l=1 poloidal `sin(πr)` + weak toroidal |
-| `magnetic` | `:uniform_field` | `direction = :z` (or `:x`) | uniform axial (l=0) or transverse (l=1) poloidal field |
+| `magnetic` | `:uniform_field` | `direction = :z` (or `:x`) | uniform axial (ℓ=1, m=0) or transverse (ℓ=1, m=1) poloidal field with P proportional to r² |
 | `velocity` | `:convective` | — | small perturbations in degrees l=1–10, `sin(πr)` radial shape |
+| `composition` | `:conductive` | — | degree-zero profile from the boundaries, diffusivity and compositional source |
 | `composition` | `:stratified` | `bottom_composition = 0.3`, `top_composition = 0.1` | linear stratification (l=0) |
 | `composition` | `:blob` | `r_center = 0.3`, `blob_width = 0.2`, `blob_composition = 0.8` | background 0.1 + Gaussian compositional shell (l=0) |
 
@@ -136,17 +137,28 @@ set!(model;
 
 ### `FileIC`
 
-Load a field from a NetCDF file written by `save_initial_conditions` or a
-compatible snapshot:
+Save and reload the spectral coefficients of one field. All ranks call the save routine, and rank zero writes the file. The receiving model needs the same spectral layout and radial size.
 
-```julia
-set!(model; temperature = FileIC("snapshots/temperature_ic.nc"))
+```@example field-file
+using GeoDynamo
+
+grid = SphericalShellGrid(lmax=8, nr=17)
+original = GeodynamoModel(grid)
+set!(original; temperature=0.5)
+model = GeodynamoModel(grid)
+mktempdir() do dir
+    path = joinpath(dir, "temperature_ic.nc")
+    save_initial_conditions(original.temperature, :temperature, path)
+    set!(model; temperature=FileIC(path))
+    nothing
+end
+@assert parent(model.temperature.spectral.data_real) == parent(original.temperature.spectral.data_real) # hide
+@assert parent(model.temperature.spectral.data_imag) == parent(original.temperature.spectral.data_imag) # hide
 ```
 
 ### `ZeroIC`
 
-Explicitly leave the field at zero (fields are zero after model construction,
-so this is a documenting no-op):
+Reset the selected field and its nonlinear history to zero.
 
 ```julia
 set!(model; velocity = ZeroIC())
@@ -176,12 +188,7 @@ same keywords.
 
 ## Saving and Restarts
 
-- `save_initial_conditions(path, fields...)` writes the current state for
-  later `FileIC` use — see [Data Output & Restart Files](io.md).
-- To continue a previous **run** (fields + clock + step), use
-  `Simulation(model; restart_from = "checkpoint_dir")` instead of ICs — see
-  [Data Output & Restart Files](io.md). ICs define a fresh start at `t = 0`;
-  restarts resume time.
+A field IC initializes one field on a fresh model. To continue a run with its clock, other active fields and multistep history, use a `CheckpointWriter`. Pass its directory to a new simulation, supply the timestep, and set an absolute stop time or iteration beyond the saved state. [Saving and restarting a simulation](@ref checkpoint-restart)
 
 ---
 

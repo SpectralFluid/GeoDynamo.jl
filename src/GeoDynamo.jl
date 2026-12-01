@@ -52,13 +52,13 @@ end
 
 function _gpu_backend_not_loaded_error()
     return ArgumentError(
-        "GPU support is not loaded. Load CUDA alongside GeoDynamo to enable architecture=:gpu.",
+        "Load CUDA or Metal alongside GeoDynamo to enable architecture=:gpu.",
     )
 end
 
 function _gpu_backend_unavailable_error()
     return ArgumentError(
-        "GPU support is loaded, but no functional CUDA device is available for architecture=:gpu.",
+        "No functional GPU backend is available. Metal requires Apple silicon and SHTnsKit 3.",
     )
 end
 
@@ -637,6 +637,7 @@ include("gpu/inner_core.jl")
 include("gpu/magnetic_step.jl")
 include("gpu/solver_step.jl")
 include("gpu/device_state.jl")
+include("gpu/execution.jl")
 include("gpu/run.jl")
 include("gpu/erk2_state.jl")
 include("gpu/erk2_step.jl")

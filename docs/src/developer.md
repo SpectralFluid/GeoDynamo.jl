@@ -3,10 +3,10 @@
 This guide covers the repository structure, development workflow, testing, and contribution guidelines for GeoDynamo.jl.
 
 !!! tip "Quick Links"
-    - [Repository Layout](#repository-layout) — understand the codebase structure
-    - [Setting Up](#setting-up-a-dev-environment) — get your environment ready
-    - [Testing](#testing) — run and write tests
-    - [Contributing](#contributing) — submit your changes
+    - [Repository Layout](#Repository-Layout) — understand the codebase structure
+    - [Setting Up](#Setting-Up-a-Dev-Environment) — get your environment ready
+    - [Testing](#Testing) — run and write tests
+    - [Contributing](#Contributing) — submit your changes
 
 ---
 
@@ -62,7 +62,7 @@ GeoDynamo.jl/
 │   │   └── composition/
 │   │       ├── field.jl          # Composition field containers/operators
 │   │       └── solver.jl         # Solver-owned compositional helpers
-│   ├── gpu/                      # Single-GPU solver port (Array/CuArray backends)
+│   ├── gpu/                      # Single-rank shell solver (Array, CuArray, MtlArray)
 │   │   ├── device.jl             # Device selection and array movement
 │   │   ├── fields.jl             # GPU spectral/physical field containers
 │   │   ├── scalar_transform.jl   # GPU scalar synthesis/analysis
@@ -143,7 +143,8 @@ GeoDynamo.jl/
 │       ├── mainloop.jl          # Solver initialization and run loop
 │       └── README.md            # Solver-stack notes
 ├── ext/
-│   └── GeoDynamoCUDAExt.jl       # CUDA backend registration for the solver path
+│   ├── GeoDynamoCUDAExt.jl       # NVIDIA CUDA backend
+│   └── GeoDynamoMetalExt.jl      # Apple Metal backend
 │
 ├── docs/
 │   ├── src/                      # Documenter source pages
@@ -164,7 +165,7 @@ GeoDynamo.jl/
 ### Clone and Initialize
 
 ```bash
-git clone https://github.com/subhk/GeoDynamo.jl
+git clone https://github.com/SpectralFluid/GeoDynamo.jl
 cd GeoDynamo.jl
 ```
 
@@ -191,7 +192,7 @@ julia --project -e 'using Pkg; Pkg.instantiate()'
 When working on MPI-dependent features, launch Julia with `mpiexec`:
 
 ```bash
-mpiexec -n 4 julia --project
+GEODYNAMO_PROC_GRID=2x2 mpiexec -n 4 julia --project=.
 ```
 
 !!! note
@@ -206,12 +207,14 @@ mpiexec -n 4 julia --project
 | Command | Description |
 |:--------|:------------|
 | `julia --project -e 'using Pkg; Pkg.test()'` | Full test suite |
-| `julia --project test/shtnskit_roundtrip.jl` | Single test file |
+| `julia --project=. -e 'using GeoDynamo; include("test/shtnskit_roundtrip.jl")'` | Single test file |
 | `julia --project test/ball_finiteness.jl` | Specific test |
 | `GEODYNAMO_PROC_GRID=2x2 mpiexec -n 4 julia --project test/r_theta_equivalence.jl` | One r×θ MPI step-equivalence driver |
 | `test/run_mpi_r_theta_equivalence.sh` | Compare `1x1`, `4x1`, `1x4`, and `2x2` scalar/velocity layouts |
 | `test/run_mpi_r_theta_equivalence_mhd.sh` | Same comparison with magnetic and composition enabled |
 | `test/run_mpi_threaded_smoke.sh` | Multi-rank, multi-thread deadlock regression smoke |
+
+Run the optional Metal suite on Apple hardware using the [Metal test environment](@ref gpu-backend). The [Case 1 timing driver](@ref case1-performance) records synchronized timestep timings on each device.
 
 ### CI Matrix
 
@@ -240,19 +243,14 @@ Documentation is built with [Documenter.jl](https://juliadocs.org/Documenter.jl/
 ### Local Build
 
 ```bash
-# Install doc dependencies
-julia --project=docs -e 'using Pkg; Pkg.instantiate()'
-
-# Build documentation
 julia --project=docs docs/make.jl
-
-# Preview (open in browser)
-open docs/build/index.html
 ```
+
+Open `docs/build/index.html` for a local preview. The build script resolves the checkout as the documentation environment's GeoDynamo dependency, executes the examples marked `@example`, and generates the API reference from its docstrings.
 
 ### CI Deployment
 
-The CI workflow automatically publishes to `gh-pages` on each push to `main`.
+The Documentation workflow publishes `main` to the development site. Version tags publish release documentation, and the stable link points to the latest tagged documentation. [Development documentation](https://spectralfluid.github.io/GeoDynamo.jl/dev/) · [Stable documentation](https://spectralfluid.github.io/GeoDynamo.jl/stable/)
 
 ---
 

@@ -78,15 +78,14 @@ Specifying the same field through both paths throws an `ArgumentError`.
 
 ## Velocity Boundary Conditions
 
-Velocity fields use toroidal-poloidal decomposition: **u** = ∇×(T**r**) + ∇×∇×(P**r**)
+The solver stores velocity as toroidal and poloidal potentials, with **u** = −∇×(rT r̂) + ∇×∇×(P r̂).
 
 ### Available BC Types
 
-| BC Type | Symbol | Toroidal (T) | Poloidal (P) | Physical Meaning |
+| BC Type | Model value | Toroidal (T) | Poloidal (P) | Physical Meaning |
 |:--------|:-------|:-------------|:-------------|:-----------------|
-| **No-slip** | `:no_slip` | T = 0 (Dirichlet) | P = 0, ∂P/∂r = 0 | All velocity components vanish at boundary |
-| **Stress-free** | `:stress_free` | ∂T/∂r = T/r (Neumann) | P = 0, ∂²P/∂r² − (2/r)∂P/∂r = 0 | Zero tangential stress, v_r = 0 |
-| **Impermeable** | `:impermeable` | Unconstrained | P = 0 (Dirichlet) | Only radial velocity vanishes |
+| **No-slip** | `NoSlip()` | T = 0 (Dirichlet) | P = 0, ∂P/∂r = 0 | All velocity components vanish at boundary |
+| **Stress-free** | `StressFree()` | ∂T/∂r = T/r (Neumann) | P = 0, ∂²P/∂r² − (2/r)∂P/∂r = 0 | Zero tangential stress, v_r = 0 |
 
 ### Physical Interpretation
 
@@ -124,18 +123,14 @@ simulation = Simulation(model; Δt = 1e-5, stop_time = 0.02)
 
 ## Magnetic Field Boundary Conditions
 
-Magnetic fields also use toroidal-poloidal decomposition: **B** = ∇×(T**r**) + ∇×∇×(P**r**)
+The magnetic field uses the same convention, **B** = −∇×(rT r̂) + ∇×∇×(P r̂).
 
 ### Available BC Types
 
-| BC Type | Symbol | Toroidal | Poloidal Inner | Poloidal Outer | Status |
-|:--------|:-------|:---------|:---------------|:---------------|:-------|
-| **Insulating** | `:insulating` | T = 0 | (∂/∂r - (l+1)/r)P = 0 | (∂/∂r + l/r)P = 0 | ✅ Implemented (default, always applied) |
-| **Conducting IC** | `:conducting_inner_core` | Continuous ∂T/∂r | Continuous ∂P/∂r | (∂/∂r + l/r)P = 0 | ✅ Implemented (shell + CNAB2; equal σ, no IC rotation) |
-| **Perfect Conductor** | `:perfect_conductor` | T = 0 | P = 0 | P = 0 | 🚧 Not yet implemented |
-
-!!! note "Implementation status"
-    **Insulating** is the default and is embedded directly in the implicit time-stepping matrices (applied automatically whenever the magnetic field is enabled). **Conducting inner core** is available as an opt-in via `magnetic_inner_bc = :conducting_inner_core` (shell geometry, CNAB2 timestepper) — see scope notes below. **Perfect conductor** is not yet implemented. Design: `docs/superpowers/specs/2026-05-26-conducting-inner-core-design.md`.
+| `magnetic_inner_bc` | Inner boundary | Outer boundary |
+|:--------------------|:---------------|:---------------|
+| `:insulating` (default) | T = 0 and P′ − (ℓ+1)P/r = 0 | T = 0 and P′ + ℓP/r = 0 |
+| `:conducting_inner_core` | T, P and their radial derivatives match the conducting core | T = 0 and P′ + ℓP/r = 0 |
 
 ### Physical Interpretation
 
@@ -178,42 +173,16 @@ For simulations with a solid, electrically conducting inner core:
     derivative) via a Schur-complement / admittance method that reuses the implicit
     solver matrices.
 
-    **Scope (current implementation):** equal conductivity `σ_ic = σ_oc`; inner core
-    co-rotating with the frame (no differential rotation / advection); `CNAB2`
-    timestepper only — `RungeKutta3`, `ExponentialRungeKutta2` and
-    `ExponentialAdamsBashforth2` all raise an error rather than silently falling back
-    to an insulating inner boundary. Variable
-    `inner_core_conductivity_ratio` and inner-core rotation are not yet wired into
-    the magnetic solve (a non-unit ratio is currently ignored, not honoured).
-    Design + scope rationale:
-    `docs/superpowers/specs/2026-05-26-conducting-inner-core-design.md`.
-
-#### Perfect Conductor
-```
-Boundary material has σ → ∞
-Tangential magnetic field = 0
-B_θ = B_φ = 0 at boundary
-```
-
-Rarely used in geodynamo context, and **not yet implemented**.
+    The solver assumes equal electrical conductivity in the two regions and an inner core co-rotating with the reference frame. This model uses CNAB2 on both CPU and supported single-rank GPUs. The `inner_core_conductivity_ratio` keyword is used by the Stefan thermal routines.
 
 ### Usage
 
-**Insulating** is the default — embedded in the implicit solver matrices and applied
-automatically whenever the magnetic field is enabled. A **conducting inner core** is
-opt-in via the `magnetic_inner_bc` parameter.
-
 ```julia
-# Default: insulating magnetic BCs (applied automatically)
-params = SolverParameters(; include_magnetic = true, geometry = :shell, ...)
-
-# Opt in to a conducting inner core (shell geometry, CNAB2 timestepper):
-params = SolverParameters(; include_magnetic = true, geometry = :shell,
-                            magnetic_inner_bc = :conducting_inner_core, ...)
+grid = SphericalShellGrid(lmax=16, nr=33, nr_inner=9)
+model = GeodynamoModel(grid; include_magnetic=true,
+                       magnetic_inner_bc=:conducting_inner_core)
+sim = Simulation(model; timestepper=CNAB2(), Δt=1e-5, stop_iteration=4)
 ```
-
-There is no `enforce_magnetic_boundary_constraints!` function. Perfect conductor is
-not yet selectable.
 
 ---
 
@@ -233,21 +202,17 @@ Temperature is a scalar field with simpler BC structure.
 | Inner | Outer | Use Case |
 |:------|:------|:---------|
 | Dirichlet | Dirichlet | Fixed temperatures at both boundaries |
-| Dirichlet | Neumann | Fixed CMB temperature, prescribed ICB heat flux |
+| Dirichlet | Neumann | Fixed ICB temperature, prescribed CMB heat flux |
 | Neumann | Dirichlet | Prescribed ICB heat flux, fixed CMB temperature |
 | Neumann | Neumann | Prescribed heat flux at both boundaries |
 
-### Special Case: Neumann-Neumann
+### Flux at both walls
 
-!!! warning "Temperature Level Indeterminacy"
-    When **both** boundaries have Neumann (flux) conditions, the temperature is only determined up to an additive constant. The governing equation only constrains temperature gradients, not the absolute level.
+During time integration, both walls enforce the prescribed radial derivative for every spherical harmonic, including the mean mode (ℓ = 0). The initial temperature sets the starting mean. The separate steady conductive solve fixes a reference temperature to determine the additive constant.
 
-**Solution**: For Neumann-Neumann BCs, GeoDynamo.jl automatically uses **Dirichlet for the l=0 (mean) mode** at the inner boundary. This pins the average temperature while allowing flux conditions for all other modes.
+### Time-dependent scalar data
 
-```
-l=0 mode (spherically symmetric mean): Dirichlet at inner boundary
-l>0 modes (variations): Neumann at both boundaries
-```
+For a time-dependent temperature or composition `BoundaryConditionSet`, the CPU solver selects the nearest sample on each wall independently. It holds the first or last sample outside the supplied time range. CNAB2 imposes the end-of-step wall, ERK2 samples the midpoint and endpoint, and RK3 samples each substage. A `Simulation` with these data uses CPU stepping even when the model requests a GPU.
 
 ### Usage
 
@@ -286,9 +251,9 @@ Composition follows the same structure as temperature.
 - **Neumann**: Prescribed mass flux (e.g., compositional release during freezing)
 - **Zero flux** (∂C/∂r = 0): No compositional exchange across boundary
 
-### Special Case: Neumann-Neumann
+### Flux at both walls
 
-Same as temperature: when both boundaries have flux conditions, the l=0 mode uses Dirichlet at the inner boundary to pin the mean composition level.
+The transient composition solve also enforces both prescribed fluxes on the mean mode. Its initial condition sets the starting mean composition.
 
 ### Usage
 
@@ -314,10 +279,8 @@ model = GeodynamoModel(grid; include_composition = true, composition_bcs)
 | | Conducting IC | ∂T/∂r continuous | T=0, (∂/∂r+l/r)P=0 |
 | **Temperature** | Fixed T | T = T₀ | T = T₀ |
 | | Fixed flux | ∂T/∂r = q | ∂T/∂r = q |
-| | Both flux | **l=0: Dirichlet**, l>0: Neumann | Neumann |
 | **Composition** | Fixed C | C = C₀ | C = C₀ |
 | | Fixed flux | ∂C/∂r = q | ∂C/∂r = q |
-| | Both flux | **l=0: Dirichlet**, l>0: Neumann | Neumann |
 
 ---
 
@@ -327,6 +290,7 @@ model = GeodynamoModel(grid; include_composition = true, composition_bcs)
 grid = SphericalShellGrid(nr = 64, lmax = 31)
 model = GeodynamoModel(
     grid;
+    include_composition = true,
     velocity_bcs = BoundaryConditions(inner = NoSlip(), outer = StressFree()),
     temperature_bcs = BoundaryConditions(inner = FixedTemperature(1.0), outer = FixedFlux(0.0)),
     composition_bcs = BoundaryConditions(inner = FixedTemperature(0.0), outer = FixedFlux(0.0)),
@@ -339,6 +303,7 @@ simulation = Simulation(model; Δt = 1e-5, stop_time = 0.02)
 ```julia
 # Per-field keyword form
 model = GeodynamoModel(grid;
+    include_composition = true,
     velocity_bcs = BoundaryConditions(inner = NoSlip(), outer = StressFree()),
     temperature_bcs = BoundaryConditions(inner = FixedTemperature(1.0),
                                          outer = FixedFlux(0.0)),

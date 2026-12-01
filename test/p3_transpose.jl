@@ -3,6 +3,28 @@ using Test, GeoDynamo, SHTnsKit, MPI, PencilArrays
 const FINALIZE_MPI_P3_TRANSPOSE = !MPI.Initialized()
 FINALIZE_MPI_P3_TRANSPOSE && MPI.Init()
 
+if MPI.Comm_size(MPI.COMM_WORLD) == 1
+    @testset "local spectral copy matches redistribution with padded Fourier bins" begin
+        cfg = GeoDynamo.create_shtnskit_config(lmax=6, mmax=2, nlat=10, nlon=18, nr=8)
+        plan = GeoDynamo.get_disttranspose_plan(cfg)
+        @test GeoDynamo._transform_solve_buffer(cfg, plan) === nothing
+        local_alm = SHTnsKit.allocate_spectral(plan)
+        redistributed = SHTnsKit.allocate_spectral(plan)
+        re = reshape(Float64.(1:(7*3*8)), 7, 3, 8)
+        im = -re
+        solve = GeoDynamo._get_disttranspose_scratch(cfg, plan).solve
+        fill!(parent(local_alm), complex(NaN, NaN))
+        GeoDynamo._storage_to_alm!(cfg, plan, local_alm, nothing, re, im)
+        GeoDynamo._storage_to_alm!(cfg, plan, redistributed, solve, re, im)
+        @test parent(local_alm) == parent(redistributed)
+        out_r, out_i = similar(re), similar(im)
+        GeoDynamo._alm_to_storage!(cfg, plan, out_r, out_i, local_alm, nothing)
+        @test out_r == re
+        @test all(iszero, out_i[:, 1, :])
+        @test out_i[:, 2:end, :] == im[:, 2:end, :]
+    end
+end
+
 @testset "Alm <-> spec_solve identity (dealiased)" begin
     cfg = GeoDynamo.create_shtnskit_config(lmax=8, mmax=8, nlat=12, nlon=24, nr=8)  # dealiased nlon=24
     plan = GeoDynamo.get_disttranspose_plan(cfg)

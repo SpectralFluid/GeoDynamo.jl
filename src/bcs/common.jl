@@ -141,13 +141,13 @@ function validate_boundary_compatibility(inner::BoundaryData, outer::BoundaryDat
         push!(errors, "Mismatched components: inner=$(inner.ncomponents), outer=$(outer.ncomponents)")
     end
 
-    # Check time dependency
-    if inner.is_time_dependent != outer.is_time_dependent
+    # Scalar walls select their time samples independently.
+    if inner.ncomponents > 1 && inner.is_time_dependent != outer.is_time_dependent
         push!(errors,
             "Time dependency mismatch: inner=$(inner.is_time_dependent), outer=$(outer.is_time_dependent)")
     end
 
-    if inner.is_time_dependent && inner.ntime != outer.ntime
+    if inner.ncomponents > 1 && inner.is_time_dependent && inner.ntime != outer.ntime
         push!(errors, "Mismatched ntime: inner=$(inner.ntime), outer=$(outer.ntime)")
     end
 
@@ -395,9 +395,12 @@ Find the appropriate time index for the current simulation time.
 Used by field-specific boundary condition modules.
 """
 function find_boundary_time_index(boundary_set::BoundaryConditionSet, current_time::Float64)
-    # Use time coordinates from inner boundary (both should be compatible)
-    time_coords = boundary_set.inner_boundary.time
+    inner = boundary_set.inner_boundary
+    times = inner.is_time_dependent ? inner.time : boundary_set.outer_boundary.time
+    return _nearest_boundary_time_index(times, current_time)
+end
 
+function _nearest_boundary_time_index(time_coords, current_time)
     if time_coords === nothing
         return 1  # Time-independent
     end

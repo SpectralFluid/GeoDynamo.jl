@@ -345,6 +345,15 @@ function _apply_solver_implicit_updates_threaded!(state::SolverState)
     return state
 end
 
+function prepare_solver_boundaries!(state::SolverState, time)
+    bcs.update_time_dependent_boundaries!(state.fields.temperature, bcs.TEMPERATURE, time)
+    if state.fields.composition !== nothing
+        bcs.update_time_dependent_boundaries!(state.fields.composition, bcs.COMPOSITION, time)
+    end
+    apply_solver_topography!(state)
+    return nothing
+end
+
 """
     apply_solver_implicit_step!(state)
 
@@ -372,6 +381,7 @@ function apply_solver_implicit_step!(state::SolverState)
     if timestepper isa ExponentialRungeKutta2
         integrate_solver_erk2_step!(state)
     else
+        prepare_solver_boundaries!(state, state.time + state.parameters.timestep)
         if _solver_can_thread_implicit_updates(timestepper) &&
            !_solver_multirank_magnetic_collective(state)
             _apply_solver_implicit_updates_threaded!(state)

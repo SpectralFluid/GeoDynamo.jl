@@ -16,18 +16,16 @@
 # `state` (NamedTuple) holds the per-field bundles, shared operators, coupling
 # factors, and the persistent physical buffers.  magnetic/composition optional
 # (nothing → skipped).  Per-field rollover (nl→prev_nl) happens inside each step.
-# Runs on Array + CuArray.  (Scratch pooled via GPUWorkspace (`state.work`).  The velocity
-# step recomputes u internally; redundant with the shared u but identical since
-# both synth the same OLD velocity.)  Device-state builder + GPU≈CPU gate = 5n2.
+# Velocity synthesis feeds both the force and advection kernels. Magnetic
+# synthesis feeds both the Lorentz force and induction within the same step.
 # =============================================================================
 
 """
     gpu_solver_step!(state) -> nothing
 
 Advance every field one CNAB2 step on the GPU, in the CPU order
-velocity → magnetic → temperature → composition, with the shared physical velocity
-and the one-step physical-field lag for velocity's buoyancy/Lorentz coupling.  See
-the file header for the `state` bundle layout and the lag semantics.  `state.magnetic`
+velocity → magnetic → temperature → composition, using the physical fields of
+the current spectral state for buoyancy, Lorentz forcing and induction. `state.magnetic`
 / `state.composition` may be `nothing` to skip those fields.  All arrays on the same backend.
 """
 function gpu_solver_step!(state)
@@ -40,15 +38,11 @@ function gpu_solver_step!(state)
     T = eltype(v.tor.spec_r)
     ph(k::Symbol) = gpu_scratch_phys!(ws, k, T, arch, cfg, nr)
 
-    # --- (1) shared physical velocity u from the OLD velocity spectral (fresh) ---
+    # The velocity force calculation writes the pre-update flow into these
+    # buffers for reuse by induction and scalar advection.
     u = ph(:st_ur); uθ = ph(:st_ut); uφ = ph(:st_up)
-    gpu_vector_spectral_to_physical!(u, uθ, uφ, spec(v.tor.spec_r, v.tor.spec_i),
-        spec(v.pol.spec_r, v.pol.spec_i), cfg, state.nlops_vel.lfac, state.nlops_vel.rscale,
-        state.nlops_vel.d1, state.nlops_vel.rinv, bw)
 
-    # --- (2) physical buffers from the OLD (start-of-step) spectral state:
-    #         T/C feed THIS step's buoyancy (fresh, CPU semantics);
-    #         B/J feed the NEXT step's Lorentz (one-step lag, CPU semantics) ---
+    # Physical fields at the beginning of this step supply buoyancy and Lorentz forcing.
     Tn = ph(:st_T); gpu_scalar_spectral_to_physical!(Tn, spec(state.temperature.spec_r, state.temperature.spec_i), cfg; ws, tag = :st_Ts)
     Cn = state.composition === nothing ? nothing :
         (c = ph(:st_C); gpu_scalar_spectral_to_physical!(c, spec(state.composition.spec_r, state.composition.spec_i), cfg; ws, tag = :st_Cs); c)
@@ -58,15 +52,16 @@ function gpu_solver_step!(state)
         br = ph(:st_Br); bθ = ph(:st_Bt); bφ = ph(:st_Bp)
         gpu_vector_spectral_to_physical!(br, bθ, bφ, spec(m.tor.spec_r, m.tor.spec_i),
             spec(m.pol.spec_r, m.pol.spec_i), cfg, state.nlops_mag.lfac, state.nlops_mag.rscale,
-            state.nlops_mag.d1, state.nlops_mag.rinv, bw)
+            state.nlops_mag.d1, state.nlops_mag.rinv, bw; ws, tag = :st_Bs)
         jtr = gpu_scratch!(ws, :st_jtr, m.tor.spec_r); jti = gpu_scratch!(ws, :st_jti, m.tor.spec_i)
         jpr = gpu_scratch!(ws, :st_jpr, m.pol.spec_r); jpi = gpu_scratch!(ws, :st_jpi, m.pol.spec_i)
         gpu_spectral_curl!(jtr, jti, jpr, jpi, m.tor.spec_r, m.tor.spec_i, m.pol.spec_r, m.pol.spec_i,
             state.nlops_mag.d1, state.nlops_mag.d2, state.nlops_mag.lfac, state.nlops_mag.rinv, state.nlops_mag.rinv2,
-            state.nlops_mag.r, bw)
+            state.nlops_mag.r, bw; ws, tag = :st_Jcurl)
         jr = ph(:st_Jr); jθ = ph(:st_Jt); jφ = ph(:st_Jp)
         gpu_vector_spectral_to_physical!(jr, jθ, jφ, spec(jtr, jti), spec(jpr, jpi), cfg,
-            state.nlops_mag.lfac, state.nlops_mag.rscale, state.nlops_mag.d1, state.nlops_mag.rinv, bw)
+            state.nlops_mag.lfac, state.nlops_mag.rscale, state.nlops_mag.d1, state.nlops_mag.rinv, bw;
+            ws, tag = :st_Js)
         Bn_r = br.data; Bn_θ = bθ.data; Bn_φ = bφ.data; Jn_r = jr.data; Jn_θ = jθ.data; Jn_φ = jφ.data
     end
 
@@ -75,7 +70,7 @@ function gpu_solver_step!(state)
     #         magnetic field before velocity, removing the Lorentz one-step lag) ---
     gpu_velocity_field_step!(v.tor, v.pol, cfg, state.nlops_vel, state.influence,
         state.inv_dt_vel, linw, lmax, bw;
-        wsplit = get(state, :wsplit, nothing), ws = ws,
+        wsplit = get(state, :wsplit, nothing), ws, velocity_output = (u, uθ, uφ),
         T_phys = Tn.data, thermal_factor = state.thermal_factor, r_vec = state.r_vec,
         C_phys = Cn === nothing ? nothing : Cn.data,
         comp_factor = state.composition === nothing ? zero(eltype(v.tor.spec_r)) : state.comp_factor,
@@ -90,7 +85,7 @@ function gpu_solver_step!(state)
         # gpu_magnetic_field_step! runs the φ0 history-flux inner boundary and
         # advances the inner-core field in place.
         gpu_magnetic_field_step!(m.tor, m.pol, u.data, uθ.data, uφ.data, cfg, state.nlops_mag,
-            state.inv_dt_mag, linw, lmax, bw; ic = state.ic, ws = ws)
+            state.inv_dt_mag, linw, lmax, bw; ic = state.ic, ws, magnetic_phys = (Bn_r, Bn_θ, Bn_φ))
     end
 
     # --- (5) temperature step with the shared u ---

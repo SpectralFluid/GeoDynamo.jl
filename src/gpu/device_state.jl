@@ -220,47 +220,6 @@ function _build_cb3_stage_pack(st, nl::Int, nr::Int, bw::Int, ::Type{T}) where {
 end
 
 """
-    _gpu_field_has_time_dependent_bc(field) -> Bool
-
-Whether `field` carries a loaded `BoundaryConditionSet` whose inner or outer data
-varies in time. `nothing` (disabled field) and fields without boundary-file support
-are both `false`.
-"""
-function _gpu_field_has_time_dependent_bc(field)
-    field === nothing && return false
-    hasproperty(field, :boundary_condition_set) || return false
-    set = field.boundary_condition_set
-    set === nothing && return false
-    return set.inner_boundary.is_time_dependent || set.outer_boundary.is_time_dependent
-end
-
-"""
-    _gpu_assert_static_bcs(st)
-
-Reject time-dependent boundary data on the GPU path.
-
-The device bundles bake boundary endpoint VALUES at pack time, whereas the CPU
-refreshes them every step (`apply_boundary_conditions!`, bcs/integration.jl). Running
-a moving boundary on the device would silently freeze it at its t=0 values, so this
-errors the same way the conducting-inner-core, `:ball`, and topography scope limits do.
-"""
-function _gpu_assert_static_bcs(st)
-    offenders = String[]
-    for (name, field) in (("temperature", st.fields.temperature),
-                          ("velocity", st.fields.velocity),
-                          ("magnetic", st.fields.magnetic),
-                          ("composition", st.fields.composition))
-        _gpu_field_has_time_dependent_bc(field) && push!(offenders, name)
-    end
-    isempty(offenders) || error(
-        "GPU solver path does not support time-dependent boundary conditions " *
-        "($(join(offenders, ", "))); the device bundle bakes boundary endpoint values " *
-        "at pack time, so the boundary would be silently frozen at its initial values. " *
-        "Use the CPU path for time-dependent boundary data.")
-    return nothing
-end
-
-"""
     _build_inner_core_pack(st, mag, nl, T) -> NamedTuple or nothing
 
 Pack the conducting-inner-core state for [`gpu_magnetic_field_step!`](@ref)'s
@@ -285,31 +244,11 @@ function _build_inner_core_pack(st, mag, nl::Int, ::Type{T}) where {T}
 end
 
 """
-    _gpu_assert_single_rank(caller)
-
-Reject the dense device-state path under MPI with more than one rank.
-
-The bundle is a whole-domain copy; nothing in `src/gpu/` is pencil- or
-rank-aware. Without this the failure surfaces as an opaque `DimensionMismatch`
-part-way through a step rather than as a scope limit.
-"""
-function _gpu_assert_single_rank(caller::AbstractString)
-    nprocs = get_nprocs()
-    nprocs == 1 || error(
-        "$caller: the GPU solver path is single-rank only (got $nprocs MPI ranks). " *
-        "The device bundle is a whole-domain dense copy — it has no pencil/halo " *
-        "awareness, so a distributed state would be silently truncated to the modes " *
-        "and radial slices owned by each rank. Run the GPU path on one rank, or use " *
-        "the CPU path for distributed runs.")
-    return nothing
-end
-
-"""
     build_gpu_solver_state(cpu_state) -> NamedTuple
 
-Assemble the `gpu_solver_step!` device-state bundle from a CPU `SolverState`
-(insulating magnetic, homogeneous BCs).  Arrays are on the CPU (Array) backend;
-move to a device with `on_architecture(GPU(), …)` for a GPU run.  The returned
+Assemble the `gpu_solver_step!` device-state bundle from a host `SolverState`.
+The bundle starts on the CPU. Use `gpu_to_device(bundle, GPU())` to move it
+to the selected GPU. The returned
 NamedTuple matches the layout consumed by [`gpu_solver_step!`](@ref): per-field
 `tor`/`pol`/scalar bundles (dense spectral + prev_nl + lin/lu + BC rows), shared
 operators (`nlops_vel`/`nlops_mag`, `d1`/`mvals`/`rinv`/`r_vec`), coupling factors,
@@ -321,12 +260,11 @@ it to the dense `(lmax+1, mmax+1, nr)` layout the GPU kernels use.  The physical
 lag buffers are read from the CPU physical fields AS THEY STAND — to reproduce the
 one-step velocity lag, build the device state AFTER one warm-up `solver_step!`.
 
-Scope limits, each rejected loudly rather than silently approximated: a conducting
-inner core, `:ball` geometry, enabled topography coupling, and time-dependent
-boundary data (endpoint VALUES are baked into the packs at build time).
+The device step supports single-rank shells with static boundary data. A
+conducting inner core requires CNAB2. Topographic coupling uses the CPU step.
 """
 function build_gpu_solver_state(st)
-    T = Float64
+    T = eltype(st.fields.velocity.toroidal.data_real)
     cfg = st.backend.shtns_config
     nl = cfg.lmax + 1
     nm = cfg.mmax + 1
@@ -335,38 +273,7 @@ function build_gpu_solver_state(st)
     p = st.parameters
     vel = st.fields.velocity
 
-    # A conducting inner core sets `magnetic_ic_admittance`. It IS supported on the
-    # CNAB2 device path (the `ic` bundle built below feeds gpu_magnetic_field_step!'s
-    # conducting branch), but the ERK2 and RungeKutta3 device steps run their own
-    # magnetic update with no `ic` hook, so reject it for those rather than silently
-    # dropping the φ0 history-flux boundary condition.
-    if st.fields.magnetic !== nothing && st.magnetic_ic_admittance !== nothing &&
-       !(st.parameters.timestepper isa CNAB2)
-        error("build_gpu_solver_state: a conducting inner core is supported on the GPU " *
-              "path for CNAB2 only; got $(typeof(st.parameters.timestepper)). The ERK2 " *
-              "and RungeKutta3 device steps have no inner-core hook and would silently " *
-              "drop the φ0 history-flux inner boundary condition.")
-    end
-    # The GPU kernels hard-code the spherical-shell layout (shell poloidal recovery,
-    # shell BC rows); a :ball config would silently integrate the wrong operators.
-    p.geometry === :shell || error(
-        "build_gpu_solver_state: GPU solver supports only :shell geometry, got $(p.geometry).")
-    # Topography core-mantle coupling has no GPU counterpart — the CPU applies
-    # apply_solver_topography! after each nonlinear pass; the GPU step never does.
-    # Error rather than silently drop the coupling when it is enabled.
-    st.topography.config.enabled && error(
-        "build_gpu_solver_state: topography coupling is enabled but the GPU step path " *
-        "does not apply it (no GPU port of apply_solver_topography!).")
-    # Boundary endpoint values are baked into the packs below — reject anything that
-    # would move underneath them.
-    _gpu_assert_static_bcs(st)
-    # The device bundle is a WHOLE-DOMAIN dense copy (see src/gpu/fields.jl: "single
-    # GPU, no MPI/pencils"). Under >1 rank `cpu_spectral_to_dense` silently drops the
-    # modes this rank does not own and fills radius by min(nr, nr_local), and the
-    # lagged physical buffers below are sized from the rank-LOCAL field — which
-    # surfaces much later as a bare DimensionMismatch inside gpu_solver_step!
-    # (`state.T_phys .= Tn.data`). Fail here instead, like the other scope limits.
-    _gpu_assert_single_rank("build_gpu_solver_state")
+    _validate_gpu_solver_state(st)
 
     # --- shared operators (host-side) ---
     d1 = Array{T}(vel.∂r.data)
@@ -499,14 +406,21 @@ end
 """
     gpu_to_device(state, arch) -> NamedTuple
 
-Deep-copy a [`build_gpu_solver_state`](@ref) bundle to `arch`'s backend: every array
-(nested per-field bundles, `nlops_*`, `influence`, the physical buffers) is moved via
-`on_architecture(arch, …)`; scalars, `config`, and `nothing` pass through.  Use this to
-move a CPU-built state to `GPU()` for the GPU≈CPU hardware gate, then run
-[`gpu_solver_step!`](@ref) on the device copy.  `gpu_to_device(state, CPU())` returns an
-independent deep copy on the host.
+Copy a [`build_gpu_solver_state`](@ref) bundle to `arch`, including field arrays,
+operators and physical buffers. Metal converts double-precision operands and
+scalar kernel parameters to single precision. Run [`gpu_solver_step!`](@ref) on
+the resulting bundle. `gpu_to_device(state, CPU())` returns an independent host copy.
 """
 gpu_to_device(state, arch::AbstractArchitecture) = _to_device(state, arch)
+
+# Scratch is shared across serial downloads of the same shape.
+_host_mirror(src, ws, key) = src isa Array ? src : Array(src)
+function _host_mirror(src::AbstractArray{T,N}, ws::GPUWorkspace, key) where {T,N}
+    src isa Array && return src
+    buf = get!(() -> Array{T,N}(undef, size(src)), ws.pool, key)::Array{T,N}
+    size(buf) == size(src) || throw(DimensionMismatch("host mirror shape changed"))
+    return copyto!(buf, src)
+end
 
 """
     dense_to_cpu_spectral!(field_spec, dense_r, dense_i, config, nr) -> field_spec
@@ -515,12 +429,17 @@ Inverse of [`cpu_spectral_to_dense`](@ref): scatter dense `(lmax+1, mmax+1, nr)`
 real/imag arrays back into the CPU slot-packed spectral storage of `field_spec`
 (`(l+1, m+1)` → mode slot).  `dense_*` may be host or device arrays (host-copied here).
 """
-function dense_to_cpu_spectral!(field_spec, dense_r, dense_i, config, nr::Int)
-    dr = dense_r isa Array ? dense_r : Array(dense_r)
-    di = dense_i isa Array ? dense_i : Array(dense_i)
-    pr = parent(field_spec.data_real)
-    pim = parent(field_spec.data_imag)
-    nr_local = size(pr, 3)
+function dense_to_cpu_spectral!(field_spec, dense_r, dense_i, config, nr::Int,
+        ws = nothing, key = :mirror_spectral)
+    GC.@preserve ws begin
+        _scatter_spectrum!(parent(field_spec.data_real), _host_mirror(dense_r, ws, key), config, nr)
+        _scatter_spectrum!(parent(field_spec.data_imag), _host_mirror(dense_i, ws, key), config, nr)
+    end
+    return field_spec
+end
+
+function _scatter_spectrum!(dst, src, config, nr)
+    nr_local = size(dst, 3)
     @inbounds for lm_idx in 1:config.nlm
         slot = local_spectral_storage_slot(config, lm_idx)
         slot === nothing && continue
@@ -528,17 +447,15 @@ function dense_to_cpu_spectral!(field_spec, dense_r, dense_i, config, nr::Int)
         m = config.m_values[lm_idx]
         (0 <= l <= config.lmax && 0 <= m <= config.mmax) || continue
         for k in 1:min(nr, nr_local)
-            set_local_spectral_value!(pr, slot, k, dr[l + 1, m + 1, k])
-            set_local_spectral_value!(pim, slot, k, di[l + 1, m + 1, k])
+            set_local_spectral_value!(dst, slot, k, src[l + 1, m + 1, k])
         end
     end
-    return field_spec
+    return dst
 end
 
-# Copy a (possibly device) dense physical array into a CPU physical field's storage.
-function _sync_phys!(field, src)
+function _sync_phys!(field, src, ws = nothing)
     src === nothing && return field
-    parent(field.data) .= (src isa Array ? src : Array(src))
+    GC.@preserve ws parent(field.data) .= _host_mirror(src, ws, :mirror_physical)
     return field
 end
 
@@ -558,44 +475,45 @@ categories are synced (the inverse of what [`build_gpu_solver_state`](@ref) read
 The `gpu_state` arrays may be host or device.
 """
 function sync_gpu_state_to_cpu!(st, gst)
+    ws = get(gst, :work, nothing)
     cfg = st.backend.shtns_config
     nr = st.runtime.outer_core_domain.N
     vel = st.fields.velocity
-    dense_to_cpu_spectral!(vel.toroidal, gst.velocity.tor.spec_r, gst.velocity.tor.spec_i, cfg, nr)
-    dense_to_cpu_spectral!(vel.poloidal, gst.velocity.pol.spec_r, gst.velocity.pol.spec_i, cfg, nr)
-    dense_to_cpu_spectral!(vel.prev_nl_toroidal, gst.velocity.tor.prev_nl_r, gst.velocity.tor.prev_nl_i, cfg, nr)
-    dense_to_cpu_spectral!(vel.prev_nl_poloidal, gst.velocity.pol.prev_nl_r, gst.velocity.pol.prev_nl_i, cfg, nr)
+    dense_to_cpu_spectral!(vel.toroidal, gst.velocity.tor.spec_r, gst.velocity.tor.spec_i, cfg, nr, ws)
+    dense_to_cpu_spectral!(vel.poloidal, gst.velocity.pol.spec_r, gst.velocity.pol.spec_i, cfg, nr, ws)
+    dense_to_cpu_spectral!(vel.prev_nl_toroidal, gst.velocity.tor.prev_nl_r, gst.velocity.tor.prev_nl_i, cfg, nr, ws)
+    dense_to_cpu_spectral!(vel.prev_nl_poloidal, gst.velocity.pol.prev_nl_r, gst.velocity.pol.prev_nl_i, cfg, nr, ws)
     tmp = st.fields.temperature
-    dense_to_cpu_spectral!(tmp.spectral, gst.temperature.spec_r, gst.temperature.spec_i, cfg, nr)
-    dense_to_cpu_spectral!(tmp.prev_nonlinear, gst.temperature.prev_nl_r, gst.temperature.prev_nl_i, cfg, nr)
-    _sync_phys!(tmp.temperature, gst.T_phys)
+    dense_to_cpu_spectral!(tmp.spectral, gst.temperature.spec_r, gst.temperature.spec_i, cfg, nr, ws)
+    dense_to_cpu_spectral!(tmp.prev_nonlinear, gst.temperature.prev_nl_r, gst.temperature.prev_nl_i, cfg, nr, ws)
+    _sync_phys!(tmp.temperature, gst.T_phys, ws)
     mag = st.fields.magnetic
     if mag !== nothing && gst.magnetic !== nothing
-        dense_to_cpu_spectral!(mag.toroidal, gst.magnetic.tor.spec_r, gst.magnetic.tor.spec_i, cfg, nr)
-        dense_to_cpu_spectral!(mag.poloidal, gst.magnetic.pol.spec_r, gst.magnetic.pol.spec_i, cfg, nr)
-        dense_to_cpu_spectral!(mag.prev_nl_toroidal, gst.magnetic.tor.prev_nl_r, gst.magnetic.tor.prev_nl_i, cfg, nr)
-        dense_to_cpu_spectral!(mag.prev_nl_poloidal, gst.magnetic.pol.prev_nl_r, gst.magnetic.pol.prev_nl_i, cfg, nr)
-        _sync_phys!(mag.magnetic.r_component, gst.B_r)
-        _sync_phys!(mag.magnetic.θ_component, gst.B_θ)
-        _sync_phys!(mag.magnetic.φ_component, gst.B_φ)
-        _sync_phys!(mag.current.r_component, gst.J_r)
-        _sync_phys!(mag.current.θ_component, gst.J_θ)
-        _sync_phys!(mag.current.φ_component, gst.J_φ)
+        dense_to_cpu_spectral!(mag.toroidal, gst.magnetic.tor.spec_r, gst.magnetic.tor.spec_i, cfg, nr, ws)
+        dense_to_cpu_spectral!(mag.poloidal, gst.magnetic.pol.spec_r, gst.magnetic.pol.spec_i, cfg, nr, ws)
+        dense_to_cpu_spectral!(mag.prev_nl_toroidal, gst.magnetic.tor.prev_nl_r, gst.magnetic.tor.prev_nl_i, cfg, nr, ws)
+        dense_to_cpu_spectral!(mag.prev_nl_poloidal, gst.magnetic.pol.prev_nl_r, gst.magnetic.pol.prev_nl_i, cfg, nr, ws)
+        _sync_phys!(mag.magnetic.r_component, gst.B_r, ws)
+        _sync_phys!(mag.magnetic.θ_component, gst.B_θ, ws)
+        _sync_phys!(mag.magnetic.φ_component, gst.B_φ, ws)
+        _sync_phys!(mag.current.r_component, gst.J_r, ws)
+        _sync_phys!(mag.current.θ_component, gst.J_θ, ws)
+        _sync_phys!(mag.current.φ_component, gst.J_φ, ws)
         # Conducting inner core: the device step advances the inner-core spectra in
         # place, so they have to come back too or a later CPU step would restart the
         # inner core from its pre-device state.
         if hasproperty(gst, :ic) && gst.ic !== nothing
             dense_to_cpu_spectral!(mag.toroidal_ic, gst.ic.tor_ic_r, gst.ic.tor_ic_i,
-                cfg, size(gst.ic.tor_ic_r, 3))
+                cfg, size(gst.ic.tor_ic_r, 3), ws, :mirror_inner_core)
             dense_to_cpu_spectral!(mag.poloidal_ic, gst.ic.pol_ic_r, gst.ic.pol_ic_i,
-                cfg, size(gst.ic.pol_ic_r, 3))
+                cfg, size(gst.ic.pol_ic_r, 3), ws, :mirror_inner_core)
         end
     end
     cmp_ = st.fields.composition
     if cmp_ !== nothing && gst.composition !== nothing
-        dense_to_cpu_spectral!(cmp_.spectral, gst.composition.spec_r, gst.composition.spec_i, cfg, nr)
-        dense_to_cpu_spectral!(cmp_.prev_nonlinear, gst.composition.prev_nl_r, gst.composition.prev_nl_i, cfg, nr)
-        _sync_phys!(cmp_.composition, gst.C_phys)
+        dense_to_cpu_spectral!(cmp_.spectral, gst.composition.spec_r, gst.composition.spec_i, cfg, nr, ws)
+        dense_to_cpu_spectral!(cmp_.prev_nonlinear, gst.composition.prev_nl_r, gst.composition.prev_nl_i, cfg, nr, ws)
+        _sync_phys!(cmp_.composition, gst.C_phys, ws)
     end
     return st
 end

@@ -2,31 +2,38 @@
 
 GeoDynamo.jl follows a grid → model → simulation setup style. Build a `SphericalShellGrid` or `SphericalBallGrid`, pass it to `GeodynamoModel` with physical and boundary-condition keywords, then advance a `Simulation`.
 
-## GPU Backend
+## [GPU Backend](@id gpu-backend)
 
-The current `:gpu` backend is an explicit single-device solver path:
-
-- dense GPU field containers hold scalar, vector, nonlinear-history, and implicit-solve arrays on the selected architecture
-- scalar transforms, Stage-2 solenoidal vector transforms, spectral curls, nonlinear projections, CNAB2 right-hand sides, batched radial solves, and the `gpu_run!` stepping loop have GPU-path implementations
-- the CUDA extension routes SHTnsKit scalar and vector transforms to CUDA when the arrays and SHTnsKit configuration are device-backed
-- each solver runtime owns a `TransformWorkspace`; on GPU-marked runtimes its scratch allocations can be sourced from the backend-provided `scratch_zeros` hook
-- `with_gpu_backend(...)` can temporarily install alternate backend implementations for tests or experimental integrations and restores the previous backend automatically afterward
-- full parity with the production CPU `SolverState` path is still guarded by broken tests while the remaining solver-integration differences are closed
-- conducting inner-core magnetic coupling is not yet wired into `build_gpu_solver_state`; insulating magnetic cases are the supported solver-state path
-
-To use `:gpu`, load CUDA before creating the solver state:
+Load `Metal` on Apple silicon or `CUDA` on NVIDIA hardware before constructing `GPU()`. The Apple backend requires SHTnsKit 3 and Metal.jl 1.11 or later in the 1.x series. To use an unreleased SHTnsKit from a sibling checkout, run the following from the GeoDynamo repository in a Julia session.
 
 ```julia
-using GeoDynamo
-using CUDA
+using Pkg
+Pkg.activate(; temp=true)
+Pkg.develop([Pkg.PackageSpec(path=pwd()), Pkg.PackageSpec(path="../SHTnsKit.jl")])
+Pkg.add("Metal")
 
-grid = SphericalShellGrid(GPU(); nr = 64, lmax = 31)
-model = GeodynamoModel(grid; include_magnetic = true)
-simulation = Simulation(model; Δt = 1e-5, stop_time = 0.02)
+using GeoDynamo, Metal
+@assert gpu_functional(:metal)
+
+grid = SphericalShellGrid(GPU(); nr=65, lmax=32)
+model = GeodynamoModel(grid; include_magnetic=true)
+sim = Simulation(model; timestepper=CNAB2(), Δt=1e-5, stop_iteration=100,
+    gpu_sync=:output)
+run!(sim)
 ```
 
-If CUDA is not installed or no functional device is available, backend creation
-fails explicitly instead of silently downgrading to CPU.
+The device step supports `CNAB2()`, `ExponentialRungeKutta2()` and `RungeKutta3()` on a single-rank shell with static boundaries. A conducting magnetic inner core requires CNAB2. Full spheres, multi-rank domains, topography and time-dependent boundaries use the CPU timestepper.
+
+Metal stores solver fields, radial factors and transform operands in single precision. The host model uses its configured precision for initialization, radial factorization and diagnostics. When allocating or transferring a floating-point field directly with `arch_zeros` or `on_architecture`, use `Float32` or `ComplexF32` for Metal.
+
+With `gpu_sync=:output`, the solver keeps the working fields on the GPU and updates the host copy for scheduled output, field-reading callbacks and the end of `run!`. An `IterationInterval` lets the solver identify in advance which steps need a copy. Call `sync_gpu_host!(sim)` before reading host fields manually between calls to `time_step!`. A CNAB2 restart at the saved timestep reuses the saved nonlinear history. [Checkpoint workflow](@ref checkpoint-restart) · [Measured Case 1 timestep performance](@ref case1-performance)
+
+The hardware test project uses the sibling SHTnsKit checkout and private GPU storage so the tests detect accidental host indexing. From the GeoDynamo repository on Julia 1.11 or later, run
+
+```sh
+julia --project=test/metal -e 'using Pkg; Pkg.instantiate()'
+julia --project=test/metal test/metal/runtests.jl
+```
 
 ```@docs; canonical=false
 GeoDynamo.SphericalShellGrid
@@ -56,17 +63,15 @@ GeoDynamo.Simulation
 | Parameter | Type | Description |
 |:----------|:-----|:------------|
 | `geometry` | Symbol | `:shell` or `:ball` — determines boundary conditions and initialization |
-| `nr` | Int | Radial grid points (applies to outer-core and inner-core grids) |
+| `nr` | Int | Radial points in the fluid domain |
+| `nr_inner` | Int | Points in the separate inner-core grid for a shell (default `max(2, nr ÷ 4)`) |
 | `lmax` | Int | Maximum spherical harmonic degree |
 | `mmax` | Int | Maximum spherical harmonic order (defaults to `lmax`) |
 | `nlat` | Int | Physical θ grid resolution |
 | `nlon` | Int | Physical φ grid resolution |
 | `radial_bandwidth` | Int | Radial finite-difference bandwidth (stencil width) |
 
-!!! note "Resolution Guidelines"
-    - Choose `lmax ≈ nr` for balanced spectral/radial workload
-    - SHTnsKit requires `nlat ≥ lmax + 2` and `nlon ≥ 2*lmax + 1`
-    - If `nlat`/`nlon` are incompatible, SHTnsKit will override them
+The grid constructors require `nlat ≥ lmax + 1` and `nlon ≥ 2mmax + 1`. For quadratic nonlinear terms they default to `nlat = (3lmax) ÷ 2 + 1` and `nlon = max(2nlat, 3mmax + 1)`. Explicit grid sizes below the transform minimum raise an error.
 
 ### SHTnsKit Transform Options
 
@@ -140,7 +145,7 @@ simulation = Simulation(model; Δt = 1e-5, timestepper = CNAB2())
     |:-------|:---------|
     | **CNAB2** | Production dynamo runs, moderate timesteps |
     | **ExponentialRungeKutta2** | Wave propagation, accuracy-critical applications |
-    | **RungeKutta3** | Higher-order transient studies and benchmarks |
+    | **RungeKutta3** | Three nonlinear evaluations per step with second-order diffusion |
 
 See [Time Integration](timestepping.md) for detailed scheme documentation.
 
@@ -176,16 +181,14 @@ For complete documentation of all boundary condition types and their physical in
 using GeoDynamo
 
 grid = SphericalShellGrid(nr = 64, lmax = 31)
-model = GeodynamoModel(grid)
-simulation = Simulation(model; Δt = 1e-5, stop_time = 0.02)
-state = simulation.model.state
+model = GeodynamoModel(grid; include_composition=true)
 
-GeoDynamo.bcs.load_boundary_conditions!(state.temperature, GeoDynamo.TEMPERATURE, Dict(
+GeoDynamo.bcs.load_boundary_conditions!(model.temperature, GeoDynamo.TEMPERATURE, Dict(
     :inner => (:uniform, 1.0),
     :outer => (:dirichlet, 0.0),
 ))
 
-GeoDynamo.bcs.load_boundary_conditions!(state.composition, GeoDynamo.COMPOSITION, Dict(
+GeoDynamo.bcs.load_boundary_conditions!(model.composition, GeoDynamo.COMPOSITION, Dict(
     :inner => (:neumann, 0.0),
     :outer => (:dirichlet, 0.0),
 ))
@@ -223,7 +226,7 @@ For non-spherical boundaries, these parameters control topography coupling. See 
 
 | Parameter | Type | Default | Description |
 |:----------|:-----|:--------|:------------|
-| `stefan_enabled` | Bool | `false` | Enable Stefan condition for ICB evolution |
+| `stefan_enabled` | Bool | `false` | Allocate a Stefan state. The simulation driver currently keeps the ICB fixed. |
 | `stefan_number` | Float64 | `1.0` | Stefan number St = c_p ΔT / L |
 
 ### Topography Data Files
@@ -250,11 +253,7 @@ model = GeodynamoModel(
 simulation = Simulation(model; Δt = 1e-5, stop_time = 0.02)
 ```
 
-**At runtime:**
-
-```julia
-enable_topography!(epsilon = 0.02, velocity = true, magnetic = true)
-```
+These keywords configure this model. The [boundary topography example](topography.md) creates a surface file and advances a shell with that surface.
 
 ---
 
@@ -292,21 +291,7 @@ simulation = Simulation(model; Δt = 1e-5, stop_time = 0.02)
 
 ### Restarts
 
-For reproducible continuation runs:
-
-```julia
-# Recommended: schedule checkpoints on the simulation.
-checkpoint = CheckpointWriter("output"; schedule = TimeInterval(0.5))
-simulation = Simulation(model; Δt = 1e-5, stop_time = 1.0,
-                        output_writers = (checkpoint,))
-run!(simulation)
-
-# Resume later from the restart directory. This is collective and should be
-# called under MPI after MPI.Init().
-simulation = Simulation(model; Δt = 1e-5, stop_time = 2.0,
-                        restart_from = "output")
-run!(simulation)
-```
+Attach a `CheckpointWriter` to the original simulation. For example, `CheckpointWriter("checkpoints"; schedule=IterationInterval(500))` saves every 500 steps. In a later job, rebuild the model and construct a new `Simulation` with `restart_from="checkpoints"`, the timestep and a later absolute stop iteration. Attach writers to the new simulation to continue saving output. [Complete save and restart example](@ref checkpoint-restart)
 
 ---
 

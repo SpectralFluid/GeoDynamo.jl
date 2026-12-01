@@ -224,8 +224,8 @@ function create_magnetic_poloidal_matrices(config::SHTnsKitConfig,
 
         # Inner boundary row
         # NOTE: the ERK2 paths stamp these same rows independently — keep
-        # src/timestep/erk2/boundary.jl + cache.jl in sync (pinned by
-        # test/magnetic_boundary_static_checks.jl).
+        # src/timestep/erk2/boundary.jl + cache.jl in sync. The free-decay test
+        # checks these endpoint conditions on the evolved magnetic field.
         if inner_regularity
             # Ball center regularity: P ~ r^{l+1} ⇒ P′(r₁) = (l+1)·P(r₁)/r₁.
             # (Identical to the insulating-inner row below — physically

@@ -48,7 +48,7 @@ function gpu_velocity_nonlinear!(nl_tor_r, nl_tor_i, nl_pol_r, nl_pol_i, tor_r, 
         C_phys = nothing, comp_factor = zero(eltype(tor_r)),
         J_r = nothing, J_θ = nothing, J_φ = nothing,
         B_r = nothing, B_θ = nothing, B_φ = nothing, lorentz_coeff = zero(eltype(tor_r)),
-        ws = nothing, tag::Symbol = :vnl)
+        ws = nothing, tag::Symbol = :vnl, velocity_output = nothing)
     # lmax kept for interface symmetry with the other field orchestrators; the spectral
     # bounds are encoded in lfac/rinv/config, so it isn't forwarded to the sub-calls here.
     arch = arch_of(tor_r)
@@ -58,7 +58,7 @@ function gpu_velocity_nonlinear!(nl_tor_r, nl_tor_i, nl_pol_r, nl_pol_i, tor_r, 
     ph(k::Symbol) = gpu_scratch_phys!(ws, Symbol(tag, k), T, arch, config, nr)
     curl_r = r_vec === nothing ? inv.(rinv) : r_vec
     # 1. velocity (tor,pol) → physical (u_r,u_θ,u_φ)
-    ur = ph(:_ur); uθ = ph(:_ut); uφ = ph(:_up)
+    ur, uθ, uφ = velocity_output === nothing ? (ph(:_ur), ph(:_ut), ph(:_up)) : velocity_output
     gpu_vector_spectral_to_physical!(ur, uθ, uφ, spec(tor_r, tor_i), spec(pol_r, pol_i), config,
         lfac, rscale, d1, rinv, bw; ws = ws, tag = Symbol(tag, :_us2p))
     # 2. vorticity ω = ∇×u (spectral)
@@ -97,15 +97,7 @@ function gpu_velocity_nonlinear!(nl_tor_r, nl_tor_i, nl_pol_r, nl_pol_i, tor_r, 
         raw_spheroidal = true, ws = ws, tag = Symbol(tag, :_fp2s))
     q_r = gpu_scratch!(ws, Symbol(tag, :_qr), nl_pol_r)
     q_i = gpu_scratch!(ws, Symbol(tag, :_qi), nl_pol_i)
-    nlat, nlon = size(ar.data, 1), size(ar.data, 2)
-    fr_k = gpu_scratch!(ws, Symbol(tag, :_fr), ar.data, (nlat, nlon))
-    q_k = gpu_scratch_complex!(ws, Symbol(tag, :_qk), nl_pol_r, (size(nl_pol_r, 1), size(nl_pol_r, 2)))
-    for k in 1:nr
-        fr_k .= @view ar.data[:, :, k]
-        _scalar_anal_into!(q_k, ws, config.sht_config, fr_k)
-        q_r[:, :, k] .= real.(q_k)
-        q_i[:, :, k] .= imag.(q_k)
-    end
+    gpu_scalar_physical_to_spectral!(spec(q_r, q_i), ar, config; ws, tag)
     rS = gpu_scratch!(ws, Symbol(tag, :_rS), nl_pol_r)
     dS = gpu_scratch!(ws, Symbol(tag, :_dS), nl_pol_r)
     rr = reshape(r_vec === nothing ? inv.(rinv) : r_vec, 1, 1, :)

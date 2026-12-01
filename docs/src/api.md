@@ -31,6 +31,7 @@ jump to a section.
     | Page | Contents |
     |:-----|:---------|
     | [Solver & Timestep](api/solver.md) | Grids, model, simulation driver, time integration, output |
+    | [GPU Programming](api/gpu.md) | Metal and CUDA device selection, synchronization, solver state and timestep routines |
     | [Physics & Fields](api/fields.md) | Velocity, magnetic, temperature, composition fields and field infrastructure |
     | [Transforms & Spectral](api/transforms.md) | SHTnsKit configs, parallel layout, spectral operators |
     | [Internals](api/internals.md) | Remaining documented `GeoDynamo` symbols |
@@ -81,7 +82,7 @@ Four callbacks are registered automatically on every new `Simulation`:
 and `nan_checker`. A user callback registered under one of those names
 replaces the built-in stop guard — pick a different name unless that is what
 you want. Use `SpecifiedTimes(t1, t2, ...)` as a schedule to trigger output or
-callbacks at exact model times.
+callbacks on the first step that reaches or passes each model time.
 
 ---
 
@@ -117,10 +118,10 @@ GeoDynamo.jl builds on these Julia packages:
 
 | Package | Purpose | Documentation |
 |:--------|:--------|:--------------|
-| **SHTnsKit.jl** | Spherical harmonic transforms | [GitHub](https://github.com/subhk/SHTnsKit.jl) |
+| **SHTnsKit.jl** | Spherical harmonic transforms | [GitHub](https://github.com/SpectralFluid/SHTnsKit.jl) |
 | **PencilArrays.jl** | Domain decomposition | [Docs](https://jipolanco.github.io/PencilArrays.jl/) |
 | **MPI.jl** | Message passing | [Docs](https://juliaparallel.org/MPI.jl/) |
-| **NetCDF.jl** | File I/O | [Docs](https://alexander-barth.github.io/NCDatasets.jl/) |
+| **NCDatasets.jl** | File I/O | [Docs](https://alexander-barth.github.io/NCDatasets.jl/) |
 
 ---
 

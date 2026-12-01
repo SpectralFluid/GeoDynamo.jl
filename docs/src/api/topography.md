@@ -1,6 +1,6 @@
 # Boundary Topography
 
-The `topography` submodule provides linearized boundary topography coupling.
+The `topography` submodule provides linearized boundary topography coupling. To attach a surface to a simulation, pass the file and coupling options to your model. [Boundary topography guide](../topography.md)
 
 ## At a Glance
 
@@ -15,7 +15,7 @@ GeoDynamo.bcs.topography
 └── precompute_gaunt_tensors!    # Compute tensors
 ```
 
-!!! example "Usage"
+!!! example "Set defaults for standalone correction routines"
     ```julia
     using GeoDynamo
 

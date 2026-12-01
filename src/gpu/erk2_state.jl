@@ -158,16 +158,11 @@ Arrays are host `Array`s; move with `gpu_to_device` alongside the base bundle.
 Boundary endpoint VALUES are baked at pack time (time-constant BCs only).
 """
 function build_gpu_erk2_state(st)
-    T = Float64
+    T = eltype(st.fields.velocity.toroidal.data_real)
     params = st.parameters
     params.timestepper isa ExponentialRungeKutta2 || error(
         "build_gpu_erk2_state: state is configured with $(typeof(params.timestepper)), not ExponentialRungeKutta2")
-    params.geometry === :shell || error(
-        "build_gpu_erk2_state: GPU ERK2 supports only :shell geometry, got $(params.geometry) " *
-        "(the velocity-poloidal recovery + boundary packs hard-code the shell layout)")
-    # The boundary packs below bake endpoint values at pack time; a time-dependent
-    # boundary would be frozen at t=0. Same scope limit as build_gpu_solver_state.
-    _gpu_assert_static_bcs(st)
+    _validate_gpu_solver_state(st)
     runtime = st.runtime
     cfg = runtime.shtns_config
     domain = runtime.outer_core_domain
@@ -198,7 +193,7 @@ function build_gpu_erk2_state(st)
     # below. Without this the base builder ships `inner_mode_values === nothing`, so
     # `_pack_erk2_bc` filled EVERY (l,m) endpoint with the spec's scalar target (0) —
     # the device enforced a zero wall while the CPU enforced the prescribed per-mode
-    # values, and `_gpu_assert_static_bcs` accepts static values by design.
+    # values, including static nonzero boundary values.
     vtv = get_bc_vectors(st.fields.velocity.toroidal)
     vel_tor_spec = with_boundary_mode_values(vel_tor_spec,
         vtv.inner_real, vtv.outer_real, vtv.inner_imag, vtv.outer_imag)

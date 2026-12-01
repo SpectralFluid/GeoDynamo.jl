@@ -11,15 +11,18 @@
 
 # One workitem per (l,m). Y[li,mi,i] = Σ_{j∈[max(1,i-bw),min(nr,i+bw)]} mat[bw+1+i-j,j]·X[li,mi,j].
 # Same ascending-j accumulation as apply_radial_derivative! (so exact == on CPU). Y ≠ X.
+@inline function _radial_band_entry(::Type{T}, X, mat, li, mi, i, bw, nr) where {T}
+    s = zero(T)
+    @inbounds for j in max(1, i - bw):min(nr, i + bw)
+        s += mat[bw + 1 + i - j, j] * X[li, mi, j]
+    end
+    return T(s)
+end
+
 @kernel function _banded_matvec_kernel!(Y, @Const(X), @Const(mat), bw::Int, nr::Int)
     li, mi = @index(Global, NTuple)
-    T = eltype(Y)
     @inbounds for i in 1:nr
-        s = zero(T)
-        for j in max(1, i - bw):min(nr, i + bw)
-            s += mat[bw + 1 + i - j, j] * X[li, mi, j]
-        end
-        Y[li, mi, i] = s
+        Y[li, mi, i] = _radial_band_entry(eltype(Y), X, mat, li, mi, i, bw, nr)
     end
 end
 
@@ -35,8 +38,23 @@ function gpu_batched_banded_matvec!(Y, X, mat, bw::Int)
     nl, nm, nr = size(Y)
     backend = KernelAbstractions.get_backend(Y)
     _banded_matvec_kernel!(backend)(Y, X, mat, bw, nr; ndrange = (nl, nm))
-    KernelAbstractions.synchronize(backend)  # eager sync; gpu_spectral_curl! calls this 2×/curl — Phase-5c: hoist to caller
+    KernelAbstractions.synchronize(backend)
     return Y
+end
+
+@kernel function _spectral_curl_kernel!(otr, oti, opr, opi, tr, ti, pr, pi_,
+        d2, lfac, rinv, rinv2, radius, bw)
+    l, m, k = @index(Global, NTuple)
+    nr = size(pr, 3)
+    d2r = _radial_band_entry(eltype(pr), pr, d2, l, m, k, bw, nr)
+    d2i = _radial_band_entry(eltype(pi_), pi_, d2, l, m, k, bw, nr)
+    @inbounds begin
+        factor = lfac[l] * rinv2[k]
+        otr[l,m,k] = rinv[k] * (d2r - factor * pr[l,m,k])
+        oti[l,m,k] = rinv[k] * (d2i - factor * pi_[l,m,k])
+        opr[l,m,k] = -radius[k] * tr[l,m,k]
+        opi[l,m,k] = -radius[k] * ti[l,m,k]
+    end
 end
 
 """
@@ -56,20 +74,9 @@ formula.  All arrays on the same backend.  Real/imag handled independently
 function gpu_spectral_curl!(dst_tor_r, dst_tor_i, dst_pol_r, dst_pol_i,
         src_tor_r, src_tor_i, src_pol_r, src_pol_i, d1, d2, lfac, rinv, rinv2, r_vec, bw::Int;
         ws = nothing, tag::Symbol = :curl)
-    # 2 mat-vec launches, each with its own synchronize (= 2 barriers/curl).
-    # Phase-5c: accept caller-owned scratch (d2P*) + hoist a single barrier
-    # after both launches (the outputs are independent, no inter-dependency).
-    d2Pr = gpu_scratch!(ws, Symbol(tag, :_d2pr), src_pol_r)
-    d2Pi = gpu_scratch!(ws, Symbol(tag, :_d2pi), src_pol_i)
-    gpu_batched_banded_matvec!(d2Pr, src_pol_r, d2, bw)
-    gpu_batched_banded_matvec!(d2Pi, src_pol_i, d2, bw)
-    lf  = reshape(lfac, :, 1, 1)
-    ri  = reshape(rinv, 1, 1, :)
-    ri2 = reshape(rinv2, 1, 1, :)
-    rr  = reshape(r_vec, 1, 1, :)
-    @. dst_tor_r = ri * (d2Pr - lf * ri2 * src_pol_r)
-    @. dst_tor_i = ri * (d2Pi - lf * ri2 * src_pol_i)
-    @. dst_pol_r = -rr * src_tor_r
-    @. dst_pol_i = -rr * src_tor_i
+    backend = KernelAbstractions.get_backend(dst_tor_r)
+    _spectral_curl_kernel!(backend)(dst_tor_r, dst_tor_i, dst_pol_r, dst_pol_i,
+        src_tor_r, src_tor_i, src_pol_r, src_pol_i, d2, lfac, rinv, rinv2, r_vec, bw;
+        ndrange = size(dst_tor_r))
     return nothing
 end

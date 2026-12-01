@@ -100,8 +100,8 @@ Returns `(E_half, E_full, phi1_half, phi1_full, phi2_full)`.
 """
 function solver_erk2_constrained_propagators(
         operator::Matrix{T},
-        row_inner::Vector{T},
-        row_outer::Vector{T},
+        row_inner::AbstractVector{<:Real},
+        row_outer::AbstractVector{<:Real},
         dt::Float64,
         l::Int;
         homogeneous::Bool = false
@@ -113,7 +113,8 @@ function solver_erk2_constrained_propagators(
     edges = [1, nr]
     n_int = length(interior)
 
-    # x_b = g0 + G·x_I from the two constraint rows.
+    # Form both constraint blocks in the operator precision. A Float32 model
+    # can supply Float32 stencil rows for a Float64 host matrix exponential.
     C_bb = T[row_inner[1] row_inner[nr]
              row_outer[1] row_outer[nr]]
     C_bI = Matrix{T}(undef, 2, n_int)

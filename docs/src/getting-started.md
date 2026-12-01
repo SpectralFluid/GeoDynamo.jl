@@ -1,186 +1,51 @@
 # Getting Started
 
-Welcome to GeoDynamo.jl! This guide will get you from zero to running your first simulation.
-
----
-
-## Prerequisites
-
-!!! note "What You Need"
-    | Requirement | Version |
-    |:------------|:--------|
-    | Julia | **1.10** or **1.11** |
-    | MPI | OpenMPI, MPICH, or Intel MPI |
-    | NetCDF | C libraries for output |
-
----
+GeoDynamo evolves rotating convection and magnetic fields in a spherical shell or a full sphere. This example runs a small CPU simulation. The same model interface supports a single Apple or NVIDIA GPU for shell simulations.
 
 ## Installation
 
-### Step 1: Install Julia
+Use Julia 1.10 or later in the 1.x series. From a terminal, clone the repository and instantiate its Julia project.
 
-Download from [julialang.org/downloads](https://julialang.org/downloads/) and ensure it's on your `PATH`.
-
-### Step 2: Install MPI & NetCDF
-
-#### Ubuntu/Debian
-
-```bash
-sudo apt install mpich libnetcdf-dev
+```sh
+git clone https://github.com/SpectralFluid/GeoDynamo.jl
+cd GeoDynamo.jl
+julia --project=. -e 'using Pkg; Pkg.instantiate()'
 ```
 
-#### macOS
+The project accepts SHTnsKit 2.x from 2.0.3 onward and 3.x. For Apple Metal, use the local SHTnsKit 3 checkout and load Metal.jl before constructing `GPU()`. The GPU guide includes the setup commands and supported configurations. [GPU backend](@ref gpu-backend)
 
-```bash
-brew install mpich netcdf
-```
+MPI.jl supplies an MPI implementation through Julia packages by default. On clusters, use the launcher for the MPI installation configured in MPI.jl. Checkpoint and history output also require MPI-enabled NetCDF/HDF5. [Parallel I/O](@ref parallel-netcdf-io)
 
-#### Fedora/RHEL
+## Your first simulation
 
-```bash
-sudo dnf install mpich netcdf-devel
-```
+Start `julia --project=.` from the repository root. This shell has 17 radial points and resolves spherical harmonics through degree 8. The simulation advances four steps of length `1e-5`.
 
-Verify MPI is working:
-
-```
-╭─────────────────────────────────────────────────────────────────────────────╮
-│  Verify MPI                                                                 │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│   $ mpiexec --version                                                       │
-│                                                                             │
-╰─────────────────────────────────────────────────────────────────────────────╯
-```
-
-### Step 3: Clone GeoDynamo.jl
-
-```
-╭─────────────────────────────────────────────────────────────────────────────╮
-│  Clone repository                                                           │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│   $ git clone https://github.com/subhk/GeoDynamo.jl                         │
-│   $ cd GeoDynamo.jl                                                         │
-│                                                                             │
-╰─────────────────────────────────────────────────────────────────────────────╯
-```
-
-### Step 4: Install Dependencies
-
-```
-╭─────────────────────────────────────────────────────────────────────────────╮
-│  Install Julia packages                                                     │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│   $ julia --project -e 'using Pkg; Pkg.instantiate(); Pkg.precompile()'     │
-│                                                                             │
-╰─────────────────────────────────────────────────────────────────────────────╯
-```
-
-!!! tip "Development Mode"
-    For development with a local SHTnsKit checkout at `../SHTnsKit.jl`:
-    ```bash
-    julia --project -e 'using Pkg; Pkg.develop(PackageSpec(path="../SHTnsKit.jl"))'
-    ```
-
-!!! tip "Optional CUDA GPU Backend"
-    The rewritten solver includes a single-device GPU path with CUDA-backed
-    SHTnsKit transforms when CUDA is available. To use it, add CUDA to your
-    environment and load it before building the solver:
-    ```julia
-    using GeoDynamo
-    using CUDA
-
-    grid = SphericalShellGrid(GPU(); nr = 64, lmax = 31)
-    model = GeodynamoModel(grid; include_magnetic = true)
-    simulation = Simulation(model; Δt = 1e-5, stop_time = 0.02)
-    ```
-
----
-
-## Verification
-
-### Test the Installation
-
-```
-╭─────────────────────────────────────────────────────────────────────────────╮
-│  Quick test                                                                 │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│   $ julia --project test/shtnskit_roundtrip.jl                              │
-│                                                                             │
-╰─────────────────────────────────────────────────────────────────────────────╯
-```
-
-```
-╭─────────────────────────────────────────────────────────────────────────────╮
-│  Full test suite                                                            │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│   $ julia --project -e 'using Pkg; Pkg.test("GeoDynamo")'                   │
-│                                                                             │
-╰─────────────────────────────────────────────────────────────────────────────╯
-```
-
-### Check SHTnsKit Features
-
-```julia
-julia> using GeoDynamo
-
-julia> info = get_shtnskit_version_info()
-julia> @show info.version
-julia> @show info.has_qst_transforms
-julia> @show info.has_energy_functions
-```
-
-!!! warning "Missing Features?"
-    Update SHTnsKit with:
-    ```julia
-    using Pkg; Pkg.update("SHTnsKit")
-    ```
-
----
-
-## Your First Simulation
-
-### Minimal Example
-
-```julia
+```@example first-run
 using GeoDynamo
 
-grid  = SphericalShellGrid(CPU(); lmax=32, nr=64, nr_inner=16)
-model = GeodynamoModel(grid; Ek=1e-4, Ra=1e6, include_magnetic=true)
+grid = SphericalShellGrid(CPU(); lmax=8, nr=17)
+model = GeodynamoModel(grid; Ek=0.01, Ra=100, include_magnetic=true)
+set!(model; temperature=AnalyticIC(:conductive),
+            velocity=RandomPerturbation(amplitude=1e-3, lmax=3, seed=7),
+            magnetic=AnalyticIC(:dipole; amplitude=0.01))
 
-set!(model; temperature = RandomPerturbation(amplitude=0.1, lmax=10),
-            magnetic    = AnalyticIC(:dipole; amplitude=1.0))
-
-sim = Simulation(model; Δt=1e-5, stop_time=0.1, stop_iteration=10_000)
-add_callback!(sim, sim -> @info("step", n=sim.model.clock.iteration);
-              schedule=IterationInterval(100))
+sim = Simulation(model; Δt=1e-5, stop_iteration=4)
 run!(sim)
+(time=sim.model.clock.time, iteration=sim.model.clock.iteration)
 ```
+
+Add a `FieldWriter` to `output_writers` to save history files, or a `CheckpointWriter` to resume a later job. [Saving and restarting a simulation](@ref checkpoint-restart)
 
 ### Running with MPI
 
-```
-╭─────────────────────────────────────────────────────────────────────────────╮
-│  MPI execution (4 processes)                                                │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│   $ mpiexec -n 4 julia --project -e '                                       │
-│       using GeoDynamo                                                       │
-│       grid = SphericalShellGrid(nr = 64, lmax = 31)                         │
-│       model = GeodynamoModel(grid; Ek = 1e-4, Ra = 1e6)                     │
-│       simulation = Simulation(model; Δt = 1e-5, stop_time = 0.02)           │
-│       run!(simulation)                                                      │
-│   '                                                                         │
-│                                                                             │
-╰─────────────────────────────────────────────────────────────────────────────╯
+Save the Julia example as `shell.jl`. For four CPU ranks, set `GEODYNAMO_PROC_GRID` to a latitude-by-radius decomposition whose product is four. This example assigns two ranks to each direction. The launcher must match MPI.jl. To install its `mpiexecjl` wrapper and run the example, use
+
+```sh
+julia --project=. -e 'using MPI; MPI.install_mpiexecjl()'
+GEODYNAMO_PROC_GRID=2x2 ~/.julia/bin/mpiexecjl --project=. -n 4 julia shell.jl
 ```
 
-!!! success "Output"
-    NetCDF files are written to `./output/` by default. See [Data Output](io.md) for details.
+Each rank runs the same script and enters collective I/O calls together. A single CPU rank or a single GPU uses the default `1x1` grid.
 
 ---
 
@@ -295,17 +160,9 @@ model = GeodynamoModel(grid;
 )
 ```
 
-### Loading from Files
+### Loading from files
 
-```julia
-# Continue from a restart directory. The restart reader is collective, so call
-# this under MPI after MPI.Init().
-simulation = Simulation(model; Δt = 1e-5, stop_time = 0.1,
-                        restart_from = "output")
-
-# Fresh initial condition from a compatible IC file
-set!(model; temperature = FileIC("path/to/temperature_ic.nc"))
-```
+Use `set!(model; temperature=FileIC("temperature_ic.nc"))` for a fresh initial condition from a compatible field file. To continue a stopped simulation with its time, iteration and multistep history, rebuild the same model and pass the checkpoint directory to `Simulation`. [Saving and restarting a simulation](@ref checkpoint-restart)
 
 ---
 
@@ -336,12 +193,12 @@ set!(model; temperature = FileIC("path/to/temperature_ic.nc"))
                                 ▼
     ┌─────────────────────────────────────────────────────────┐
     │  5. ANALYZE                                             │
-    │     Inspect NetCDF output in ./output/                  │
+    │     Read files from your writer directory                  │
     └───────────────────────────┬─────────────────────────────┘
                                 ▼
     ┌─────────────────────────────────────────────────────────┐
     │  6. RESTART (optional)                                  │
-    │     Simulation(model; restart_from = "output")          │
+    │     Simulation(model; Δt, restart_from = dir)          │
     └─────────────────────────────────────────────────────────┘
 ```
 

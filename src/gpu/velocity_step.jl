@@ -45,7 +45,7 @@ function gpu_velocity_field_step!(tor, pol, config, nlops, influence,
         C_phys = nothing, comp_factor = zero(eltype(tor.spec_r)),
         J_r = nothing, J_θ = nothing, J_φ = nothing,
         B_r = nothing, B_θ = nothing, B_φ = nothing, lorentz_coeff = zero(eltype(tor.spec_r)),
-        ws = nothing)
+        ws = nothing, velocity_output = nothing)
 
     # 1. velocity nonlinear (5i): nl_tor / nl_pol captured from the OLD tor/pol spec.
     nlt_r = gpu_scratch!(ws, :vstep_nltr, tor.spec_r)
@@ -61,7 +61,7 @@ function gpu_velocity_field_step!(tor, pol, config, nlops, influence,
         r_vec = r_vec === nothing && hasproperty(nlops, :r) ? nlops.r : r_vec,
         C_phys = C_phys, comp_factor = comp_factor,
         J_r = J_r, J_θ = J_θ, J_φ = J_φ, B_r = B_r, B_θ = B_θ, B_φ = B_φ,
-        lorentz_coeff = lorentz_coeff)
+        lorentz_coeff = lorentz_coeff, ws, velocity_output)
 
     # 2. toroidal CNAB2 RHS (5c) from OLD tor spec, then implicit solve (5d).
     rt_r = gpu_scratch!(ws, :vstep_rtr, tor.spec_r); rt_i = gpu_scratch!(ws, :vstep_rti, tor.spec_i)
@@ -136,32 +136,65 @@ function gpu_poloidal_wsplit_advance!(P_new, P, nlv, prev_nl, wsplit,
     LW = gpu_scratch!(ws, Symbol(tag, :_LW), P)
     gpu_batched_banded_matvec_perl!(LW, W, wsplit.wlin, bw)
     rhs = gpu_scratch!(ws, Symbol(tag, :_rhs), P)
-    @. rhs = inv_dt * W + linear_weight * LW + T(1.5) * nlv - T(0.5) * prev_nl
+    three_halves, one_half = T(1.5), T(0.5)
+    # In single precision, recovering all of P from D_pol*P on every step
+    # accumulates roundoff even for a steady solution. With
+    # A = (mass/dt)I - θL, A*(W_new-W) = L*W + N_AB2 on every shell row.
+    increment = T === Float32
+    if increment
+        @. rhs = (LW + nlv) + one_half * (nlv - prev_nl)
+    else
+        @. rhs = inv_dt * W + linear_weight * LW + three_halves * nlv - one_half * prev_nl
+    end
     Wp = gpu_scratch!(ws, Symbol(tag, :_Wp), P)
     gpu_batched_banded_solve!(Wp, rhs, wsplit.wlu, bw)
-    Wp[:, :, 1] .= zero(T)
-    Wp[:, :, nr] .= zero(T)
+    if increment
+        @views Wp[:, :, 1] .= .-P[:, :, 1]
+        @views Wp[:, :, nr] .= .-P[:, :, nr]
+    else
+        Wp[:, :, 1] .= zero(T)
+        Wp[:, :, nr] .= zero(T)
+    end
     Pp = gpu_scratch!(ws, Symbol(tag, :_Pp), P)
     gpu_batched_banded_solve!(Pp, Wp, wsplit.plu, bw)
-    # endpoint first-derivative residuals, per (l,m)
-    nl_, nm_ = size(P, 1), size(P, 2)
-    rho1 = gpu_scratch!(ws, Symbol(tag, :_r1), P, (nl_, nm_))
-    rho2 = gpu_scratch!(ws, Symbol(tag, :_r2), P, (nl_, nm_))
-    dprod = gpu_scratch!(ws, Symbol(tag, :_dp), P)
-    dprod .= Pp .* reshape(wsplit.d1_inner, 1, 1, :)
-    sum!(reshape(rho1, nl_, nm_, 1), dprod)
-    dprod .= Pp .* reshape(wsplit.d1_outer, 1, 1, :)
-    sum!(reshape(rho2, nl_, nm_, 1), dprod)
-    M11 = reshape(@view(wsplit.M[1, 1, :]), :, 1); M12 = reshape(@view(wsplit.M[1, 2, :]), :, 1)
-    M21 = reshape(@view(wsplit.M[2, 1, :]), :, 1); M22 = reshape(@view(wsplit.M[2, 2, :]), :, 1)
-    a1 = gpu_scratch!(ws, Symbol(tag, :_a1), P, (nl_, nm_))
-    a2 = gpu_scratch!(ws, Symbol(tag, :_a2), P, (nl_, nm_))
-    # det folded into the a-broadcasts; unfilled degree slots get det=0 → guard to 1
-    @. a1 = (-rho1 * M22 + rho2 * M12) / (M11 * M22 - M12 * M21 + T((M11 * M22 - M12 * M21) == 0))
-    @. a2 = (-rho2 * M11 + rho1 * M21) / (M11 * M22 - M12 * M21 + T((M11 * M22 - M12 * M21) == 0))
-    h1 = reshape(wsplit.h1, size(wsplit.h1, 1), 1, nr)   # (nl, 1, nr), zero-copy
-    h2 = reshape(wsplit.h2, size(wsplit.h2, 1), 1, nr)
-    @. P_new = Pp + a1 * h1 + a2 * h2
-    P_new[1, :, :] .= zero(T)              # l = 0 carries no poloidal flow
-    return P_new
+    increment && (Pp .+= P)
+    return _gpu_correct_poloidal_endpoints!(P_new, Pp, wsplit.d1_inner, wsplit.d1_outer,
+        wsplit.M, wsplit.h1, wsplit.h2)
+end
+
+# One work item owns the whole radial profile. It can apply both Green
+# responses once it has measured the two endpoint residuals.
+@kernel function _poloidal_endpoints_kernel!(P, Pt, inner, outer, M, h1, h2)
+    l, m = @index(Global, NTuple)
+    T = eltype(Pt)
+    nr = size(Pt, 3)
+    @inbounds if l == 1
+        for k in 1:nr
+            P[l, m, k] = zero(T)
+        end
+    else
+        rho1 = zero(T)
+        rho2 = zero(T)
+        for k in 1:nr
+            value = Pt[l, m, k]
+            rho1 += value * inner[k]
+            rho2 += value * outer[k]
+        end
+        m11, m12 = M[1, 1, l], M[1, 2, l]
+        m21, m22 = M[2, 1, l], M[2, 2, l]
+        det = m11 * m22 - m12 * m21
+        denom = ifelse(iszero(det), one(det), det)
+        a1 = (-rho1 * m22 + rho2 * m12) / denom
+        a2 = (-rho2 * m11 + rho1 * m21) / denom
+        for k in 1:nr
+            P[l, m, k] = Pt[l, m, k] + a1 * h1[l, k] + a2 * h2[l, k]
+        end
+    end
+end
+
+function _gpu_correct_poloidal_endpoints!(P, Pt, inner, outer, M, h1, h2)
+    backend = KernelAbstractions.get_backend(P)
+    _poloidal_endpoints_kernel!(backend)(P, Pt, inner, outer, M, h1, h2;
+        ndrange = (size(P, 1), size(P, 2)))
+    return P
 end

@@ -72,7 +72,7 @@ include(joinpath(@__DIR__, "gpu_test_preamble.jl"))
     end
 
     @testset "GPU execution + GPU≈CPU parity (Phase-2 gate) [GPU-BOX]" begin
-        if !GeoDynamo.gpu_functional()
+        if !GeoDynamo.gpu_functional(:cuda)
             @test_skip "requires a functional CUDA GPU"
         else
             # scalar advection: CPU(Array) reference vs GPU(CuArray)

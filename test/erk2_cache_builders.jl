@@ -84,6 +84,17 @@ using LinearAlgebra
         end
     end
 
+    @testset "Float32 scalar propagators with mixed boundary conditions" begin
+        single = GeoDynamo.create_solver_erk2_scalar_cache(
+            Float32, cfg, dom, diffusivity, dt, 2)
+        double = GeoDynamo.create_solver_erk2_scalar_cache(
+            Float64, cfg, dom, diffusivity, dt, 2)
+        for (a, b) in zip(single.E_full, double.E_full)
+            @test eltype(a) === Float32
+            @test a ≈ b rtol=5eps(Float32)
+        end
+    end
+
     @testset "create_solver_erk2_scalar_cache (krylov path)" begin
         cache = GeoDynamo.create_solver_erk2_scalar_cache(
             Float64, cfg, dom, diffusivity, dt, 1; use_krylov = true, m = 12, tol = 1e-9)

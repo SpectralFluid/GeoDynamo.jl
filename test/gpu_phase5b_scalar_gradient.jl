@@ -94,7 +94,7 @@ using Random
     end
 
     @testset "GPU execution + GPU≈CPU parity (Phase-5b gate) [GPU-BOX]" begin
-        if !GeoDynamo.gpu_functional()
+        if !GeoDynamo.gpu_functional(:cuda)
             @test_skip "requires a functional CUDA GPU"
         else
             lmax, mmax, nr, bw = 6, 6, 4, 2

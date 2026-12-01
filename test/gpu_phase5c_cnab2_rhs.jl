@@ -48,7 +48,7 @@ end
     end
 
     @testset "GPU execution + GPU≈CPU parity (Phase-5c gate) [GPU-BOX]" begin
-        if !GeoDynamo.gpu_functional()
+        if !GeoDynamo.gpu_functional(:cuda)
             @test_skip "requires a functional CUDA GPU"
         else
             N, bw, nl, nm = 12, 2, 4, 3

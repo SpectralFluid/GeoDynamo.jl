@@ -197,7 +197,7 @@ end
     end
 
     @testset "GPU execution + GPU≈CPU parity (Phase-3 gate) [GPU-BOX]" begin
-        if !GeoDynamo.gpu_functional()
+        if !GeoDynamo.gpu_functional(:cuda)
             @test_skip "requires a functional CUDA GPU"
         else
             Random.seed!(1104)

@@ -198,6 +198,43 @@ function _to_spec_solve_impl!(scratch, Alm, lmax::Int, nr_local::Int)
     return nothing
 end
 
+# On one rank the field and transform layouts both have axes (l, m, radius).
+# The rFFT plan may have extra longitude bins after the configured m range.
+function _transform_solve_buffer(cfg, plan)
+    if plan.cfg.mres == 1 && MPI.Comm_size(cfg.pencils.θ_comm) == 1 &&
+            MPI.Comm_size(cfg.pencils.r_comm) == 1
+        return nothing
+    end
+    return _get_disttranspose_scratch(cfg, plan).solve
+end
+
+function _storage_to_alm!(cfg, plan, alm, solve, re, im)
+    if solve === nothing
+        a = parent(alm)
+        @views a[:, axes(re, 2), :] .= complex.(re, im)
+        @views fill!(a[:, (size(re, 2)+1):end, :], zero(eltype(a)))
+    else
+        spec_storage_to_solve!(cfg, solve, re, im, plan)
+        from_spec_solve!(cfg, alm, solve, plan)
+    end
+    return alm
+end
+
+function _alm_to_storage!(cfg, plan, re, im, alm, solve)
+    if solve === nothing
+        a = parent(alm)
+        @inbounds for k in axes(re, 3), m in axes(re, 2), l in axes(re, 1)
+            z = a[l, m, k]
+            re[l, m, k] = real(z)
+            im[l, m, k] = m == 1 ? zero(eltype(im)) : imag(z)
+        end
+    else
+        solve = to_spec_solve(cfg, alm, plan)
+        solve_to_spec_storage!(cfg, re, im, solve, plan)
+    end
+    return nothing
+end
+
 """
     from_spec_solve!(cfg, Alm, solve, plan)
 

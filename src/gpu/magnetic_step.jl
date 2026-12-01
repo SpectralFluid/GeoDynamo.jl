@@ -61,7 +61,7 @@ All arrays on the same backend.
 """
 function gpu_magnetic_field_step!(tor, pol, u_r, u_θ, u_φ, config, nlops,
         inv_dt, linear_weight, lmax::Int, bw::Int; continuity_mag::Bool = false, ic = nothing,
-        ws = nothing)
+        ws = nothing, magnetic_phys = nothing)
     nl, nm, _ = size(tor.spec_r)
     # 1. magnetic nonlinear (5h): nl_tor/nl_pol from the OLD B (tor/pol spec).
     nlt_r = gpu_scratch!(ws, :mstep_nltr, tor.spec_r); nlt_i = gpu_scratch!(ws, :mstep_nlti, tor.spec_i)
@@ -69,7 +69,7 @@ function gpu_magnetic_field_step!(tor, pol, u_r, u_θ, u_φ, config, nlops,
     gpu_magnetic_nonlinear!(nlt_r, nlt_i, nlp_r, nlp_i,
         tor.spec_r, tor.spec_i, pol.spec_r, pol.spec_i, u_r, u_θ, u_φ, config,
         nlops.d1, nlops.d2, nlops.lfac, nlops.rinv, nlops.rinv2, nlops.rscale, lmax, bw;
-        r_vec = hasproperty(nlops, :r) ? nlops.r : nothing)
+        r_vec = hasproperty(nlops, :r) ? nlops.r : nothing, ws, magnetic_phys)
 
     # 2. inner-boundary RHS rows for tor/pol. Three cases:
     #    - conducting (ic given): inner = φ0 history flux (5l) from the OLD inner-core state.
@@ -108,11 +108,11 @@ function gpu_magnetic_field_step!(tor, pol, u_r, u_θ, u_φ, config, nlops,
     pol.spec_r .= rp_r; pol.spec_i .= rp_i
 
     # 5b. conducting: reconstruct the inner-core profile from the NEW outer-core ICB value
-    #     (g = spec[:,:,1], materialized). Reconstruct reads the OLD ic state (5l requires
+    #     (g is a view of spec[:,:,1]). Reconstruct reads the OLD ic state (5l requires
     #     S_new ≠ S_old → scratch), then writes the new profile back into the ic state.
     if ic !== nothing
-        gt_r = tor.spec_r[:, :, 1]; gt_i = tor.spec_i[:, :, 1]
-        gp_r = pol.spec_r[:, :, 1]; gp_i = pol.spec_i[:, :, 1]
+        gt_r, gt_i = selectdim(tor.spec_r, 3, 1), selectdim(tor.spec_i, 3, 1)
+        gp_r, gp_i = selectdim(pol.spec_r, 3, 1), selectdim(pol.spec_i, 3, 1)
         nic_tr = gpu_scratch!(ws, :mstep_ictr, ic.tor_ic_r); nic_ti = gpu_scratch!(ws, :mstep_icti, ic.tor_ic_i)
         nic_pr = gpu_scratch!(ws, :mstep_icpr, ic.pol_ic_r); nic_pi = gpu_scratch!(ws, :mstep_icpi, ic.pol_ic_i)
         gpu_reconstruct_inner_core!(nic_tr, nic_ti, ic.tor_ic_r, ic.tor_ic_i, gt_r, gt_i, ic.tor_adm; ws)

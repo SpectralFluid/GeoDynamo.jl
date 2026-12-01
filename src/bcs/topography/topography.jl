@@ -33,7 +33,7 @@ using NCDatasets
 import ..bcs: BoundaryLocation, INNER_BOUNDARY, OUTER_BOUNDARY
 import ..bcs: BoundaryType, DIRICHLET, NEUMANN
 import ..bcs: FieldType, TEMPERATURE, COMPOSITION, VELOCITY, MAGNETIC
-import ..bcs: get_rank, get_comm
+import ..bcs: get_rank, get_comm, scalar_boundary_rows
 import ..bcs: shtns_spectral_to_physical
 
 # `local_spectral_storage_slot` and `get_mode_index` are defined at the GeoDynamo
@@ -134,6 +134,17 @@ function reset_boundary_to_base!(bv::AbstractMatrix)
     end
     _restore_boundary_to_base!(bv, entry)
     return bv
+end
+
+# A freshly prescribed wall replaces the base for subsequent topographic corrections.
+function update_boundary_base!(bv::AbstractMatrix)
+    lock(_BOUNDARY_VALUE_BASE_LOCK) do
+        entry = get(_BOUNDARY_VALUE_BASE, objectid(bv), nothing)
+        if entry !== nothing && entry.target.value === bv
+            copyto!(entry.snapshot, bv)
+        end
+    end
+    return nothing
 end
 
 function clear_boundary_value_base_cache!()
@@ -360,24 +371,24 @@ the simulation timestep.
 - `config`: TopographyCouplingConfig (optional, uses global if not provided)
 """
 function apply_all_topography_corrections!(fields, topography;
-        config::TopographyCouplingConfig = get_topography_config())
+        config::TopographyCouplingConfig = get_topography_config(), workspaces = nothing)
     if !config.enabled
         return nothing
     end
 
     # Apply velocity corrections if enabled and field exists
     if config.velocity_coupling && hasfield(typeof(fields), :velocity)
-        apply_velocity_topography_correction!(fields.velocity, topography, config)
+        apply_velocity_topography_correction!(fields.velocity, topography, config; workspaces)
     end
 
     # Apply magnetic corrections if enabled and field exists
     if config.magnetic_coupling && hasfield(typeof(fields), :magnetic)
-        apply_magnetic_topography_correction!(fields.magnetic, topography, config)
+        apply_magnetic_topography_correction!(fields.magnetic, topography, config; workspaces)
     end
 
     # Apply thermal corrections if enabled and field exists
     if config.thermal_coupling && hasfield(typeof(fields), :temperature)
-        apply_thermal_topography_correction!(fields.temperature, topography, config)
+        apply_thermal_topography_correction!(fields.temperature, topography, config; workspaces)
     end
 
     return nothing

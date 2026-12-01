@@ -1,6 +1,6 @@
 # Christensen et al. (2001), Case 1, equations (9)–(12), (17)–(18) and Table 2.
 # https://www.ipgp.fr/~aubert/benchmark.pdf
-# Run with julia --project=. scripts/christensen_benchmark_case1.jl smoke|full
+# Run with julia --project=. scripts/christensen_benchmark_case1.jl smoke|full [cpu|metal|cuda]
 using GeoDynamo
 using FFTW: rfft
 using MPI
@@ -17,7 +17,7 @@ const PM_CASE1 = 5.0
 const REF = (Ekin=30.773, Emag=626.41, T=0.37338, uφ=-7.6250, Bθ=-4.9289, ω=-3.1017)
 const TOL = (Ekin=0.020, Emag=0.40, T=0.00040, uφ=0.0060, Bθ=0.0060, ω=0.0040)
 
-function case1_parameters(; mode::Symbol=:smoke, nr=mode === :full ? 65 : 17,
+function case1_parameters(; mode::Symbol=:smoke, architecture::Symbol=:cpu, nr=mode === :full ? 65 : 17,
         lmax=mode === :full ? 64 : 8, dt=mode === :full ? 1e-5 : 2e-5)
     mode in (:smoke, :full) || throw(ArgumentError("mode must be :smoke or :full"))
     nr >= 9 && isodd(nr) || throw(ArgumentError("use an odd nr ≥ 9 to sample mid-depth"))
@@ -28,7 +28,7 @@ function case1_parameters(; mode::Symbol=:smoke, nr=mode === :full ? 65 : 17,
     # below. The solver uses g ∝ r and the paper uses g ∝ r/r_o.
     min_nlat = (3lmax)÷2 + 1
     nlat = isodd(min_nlat) ? min_nlat : min_nlat+1  # include the equator
-    return G.SolverParameters(geometry=:shell, radius_ratio=R_I/R_O,
+    return G.SolverParameters(; architecture, geometry=:shell, radius_ratio=R_I/R_O,
         nr=nr, nr_inner=max(2, nr÷4), lmax=lmax, mmax=lmax,
         nlat=nlat, nlon=nextprod((2,3,5), 3lmax+1), Ek=E_CASE1/2, Ra=100/(2R_O),
         Pr=1.0, Pm=PM_CASE1, include_magnetic=true, include_composition=false,
@@ -131,21 +131,32 @@ function case1_phase_coefficient(state)
     return MPI.Allreduce(z, MPI.SUM, G.get_comm())
 end
 
+function case1_simulation(state)
+    p = state.parameters
+    grid = G.SphericalShellGrid(state.backend.architecture; p.lmax, p.mmax, p.nlat,
+        p.nlon, p.nr, p.nr_inner, r_inner=R_I, r_outer=R_O)
+    model = G.GeodynamoModel(state, grid, G.Clock(time=state.time, iteration=state.step))
+    return G.Simulation(model; dt=p.timestep, timestepper=p.timestepper, gpu_sync=:output)
+end
+
 function run_case1(; mode::Symbol=:smoke, dt=mode === :full ? 1e-5 : 2e-5, steps=mode === :full ? ceil(Int,15/(PM_CASE1*dt)) : 10,
         check=mode === :full, kwargs...)
     steps >= 1 || throw(ArgumentError("steps must be positive"))
     params = case1_parameters(; mode, dt, kwargs...)
     check && steps*dt*PM_CASE1 < 15-1e-12 && throw(ArgumentError("full comparison requires 15 viscous times"))
     state = initialize_case1(params)
+    simulation = case1_simulation(state)
     # Measure terminal drift over at most 0.05 viscous times to resolve the phase of m=4.
     drift_steps = clamp(round(Int, 0.05/(dt*PM_CASE1)), 1, steps)
     z0 = case1_phase_coefficient(state)
     for step in 1:steps
-        G.solver_step!(state)
+        G.time_step!(simulation)
         if step == steps - drift_steps
+            G.sync_gpu_host!(simulation)
             z0 = case1_phase_coefficient(state)
         end
     end
+    G.sync_gpu_host!(simulation)
     z1 = case1_phase_coefficient(state)
     ω = iszero(z0*z1) ? NaN : -angle(z1*conj(z0))/(4*PM_CASE1*dt*drift_steps)
     result = (; case1_energies(state)..., case1_point(state)..., ω)
@@ -159,5 +170,14 @@ function run_case1(; mode::Symbol=:smoke, dt=mode === :full ? 1e-5 : 2e-5, steps
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    run_case1(; mode=Symbol(isempty(ARGS) ? "smoke" : only(ARGS)))
+    length(ARGS) <= 2 || error("usage: christensen_benchmark_case1.jl [smoke|full] [cpu|metal|cuda]")
+    device = get(ARGS, 2, "cpu")
+    if device == "metal"
+        import Metal
+    elseif device == "cuda"
+        import CUDA
+    elseif device != "cpu"
+        throw(ArgumentError("unknown device $device (use cpu, metal or cuda)"))
+    end
+    run_case1(; mode=Symbol(get(ARGS, 1, "smoke")), architecture=device == "cpu" ? :cpu : :gpu)
 end

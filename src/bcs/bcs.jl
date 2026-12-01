@@ -302,35 +302,57 @@ function update_time_dependent_boundaries!(field, field_type::FieldType, current
         return field
     end
 
-    time_index = find_boundary_time_index(boundary_set, current_time)
-    if hasfield(typeof(field), :boundary_time_index)
-        field.boundary_time_index[] = time_index
-    end
-
     if field_type == TEMPERATURE || field_type == COMPOSITION
         if !hasfield(typeof(field), :config) || !hasfield(typeof(field), :boundary_values)
             return field
         end
 
-        config = field.config
-        inner_slice = _extract_boundary_slice(boundary_set.inner_boundary, time_index)
-        outer_slice = _extract_boundary_slice(boundary_set.outer_boundary, time_index)
-        inner_coeffs = shtns_physical_to_spectral(inner_slice, config)
-        outer_coeffs = shtns_physical_to_spectral(outer_slice, config)
-
-        fill!(field.boundary_values, zero(eltype(field.boundary_values)))
-        nlm = min(size(field.boundary_values, 2), length(inner_coeffs), length(outer_coeffs))
-        for idx in 1:nlm
-            field.boundary_values[1, idx] = inner_coeffs[idx]
-            field.boundary_values[2, idx] = outer_coeffs[idx]
-        end
-
-        return field
+        return _set_scalar_wall_spectra!(field, boundary_set, current_time)
     end
 
     throw(ArgumentError(
         "Time-dependent vector BC updates are not supported by update_time_dependent_boundaries!; " *
         "velocity and magnetic BCs are embedded in the implicit matrix system."))
+end
+
+# BoundaryData exposes mutable arrays. Compare the selected slice so an edit
+# to the active sample is visible even when its time index stays the same.
+function _wall_sample(previous, data, index, config)
+    slice = _extract_boundary_slice(data, index)
+    truncation = (config.lmax, config.mmax, config.nlm)
+    if previous !== nothing && previous.truncation == truncation && isequal(previous.physical, slice)
+        return previous
+    end
+    physical = copyto!(Matrix{eltype(slice)}(undef, size(slice)), slice)
+    coefficients = shtns_physical_to_spectral(physical, config; return_complex = true)
+    return ScalarWallSample(physical, coefficients, truncation)
+end
+
+function _set_scalar_wall_spectra!(field, boundary_set, current_time)
+    # Each wall may have its own sample times, including a static opposite wall.
+    inner, outer = boundary_set.inner_boundary, boundary_set.outer_boundary
+    ii = _nearest_boundary_time_index(inner.time, current_time)
+    oi = _nearest_boundary_time_index(outer.time, current_time)
+    cache = hasproperty(field, :boundary_interpolation_cache) ? field.boundary_interpolation_cache : nothing
+    stored = cache isa BoundaryInterpolationCache
+    inner_sample = _wall_sample(stored ? cache.inner_sample : nothing, inner, ii, field.config)
+    outer_sample = _wall_sample(stored ? cache.outer_sample : nothing, outer, oi, field.config)
+    if stored
+        cache.inner_sample = inner_sample
+        cache.outer_sample = outer_sample
+    end
+    inner_coeffs, outer_coeffs = inner_sample.coefficients, outer_sample.coefficients
+    re, im = scalar_boundary_rows(field)
+    @views begin
+        re[1, :] .= real.(inner_coeffs)
+        re[2, :] .= real.(outer_coeffs)
+        im[1, :] .= imag.(inner_coeffs)
+        im[2, :] .= imag.(outer_coeffs)
+    end
+    topography.update_boundary_base!(re)
+    topography.update_boundary_base!(im)
+    field.boundary_time_index[] = inner.is_time_dependent ? ii : oi
+    return field
 end
 
 """
@@ -384,12 +406,12 @@ end
 
 function _extract_boundary_slice(boundary_data::BoundaryData, time_index::Int)
     values = boundary_data.values
-    if !boundary_data.is_time_dependent
+    if ndims(values) == 2
         return values
-    elseif ndims(values) == 3
-        return Matrix(@view values[:, :, time_index])
+    elseif ndims(values) == 3 && boundary_data.ncomponents == 1
+        return @view values[:, :, time_index]
     elseif ndims(values) == 4 && boundary_data.ncomponents == 1
-        return Matrix(@view values[:, :, time_index, 1])
+        return @view values[:, :, time_index, 1]
     else
         throw(ArgumentError(
             "Only scalar time-dependent boundary data can be updated automatically; got array with size $(size(values))."))

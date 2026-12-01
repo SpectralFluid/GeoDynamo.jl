@@ -93,6 +93,7 @@ function prepare_solver_erk2_field!(
         config::SHTnsConfigType,
         dt::Float64;
         mass_coeff::Float64 = 1.0,
+        refresh_wall_forcing::Bool = false,
         bc_spec::Union{SolverERK2BoundarySpec{T}, Nothing} = nothing
 ) where {T}
     cache.use_krylov &&
@@ -156,6 +157,19 @@ function prepare_solver_erk2_field!(
             slot,
             r_range
         )
+
+        if refresh_wall_forcing
+            # The constrained exponential reads its inhomogeneous forcing from
+            # the input endpoints. Use the midpoint wall for the interior update.
+            solver_enforce_erk2_bc!(ur, bc_spec.inner, 1, l, nr;
+                value_override = boundary_mode_value(bc_spec.inner_mode_values, lm_idx))
+            solver_enforce_erk2_bc!(ur, bc_spec.outer, nr, l, nr;
+                value_override = boundary_mode_value(bc_spec.outer_mode_values, lm_idx))
+            solver_enforce_erk2_bc!(ui, bc_spec.inner, 1, l, nr;
+                value_override = boundary_mode_value(bc_spec.inner_mode_values_imag, lm_idx))
+            solver_enforce_erk2_bc!(ui, bc_spec.outer, nr, l, nr;
+                value_override = boundary_mode_value(bc_spec.outer_mode_values_imag, lm_idx))
+        end
 
         # Real component
         LA.mul!(linear_tmp, E_full, ur)
@@ -602,6 +616,8 @@ function integrate_solver_erk2_step!(state::SolverState{
     # center-regularity Robin row; outer rows are unchanged.
     inner_regularity = params.geometry === :ball
 
+    prepare_solver_boundaries!(state, state.time + params.timestep / 2)
+
     # Build the boundary embedding for each active field up front so the stage
     # march can stay uniform across temperature, velocity, magnetic, and composition.
     temp_bc = _get_or_build_erk2_boundary_spec!(
@@ -669,7 +685,8 @@ function integrate_solver_erk2_step!(state::SolverState{
         temp_cache,
         runtime.shtns_config,
         params.timestep;
-        bc_spec = temp_bc
+        bc_spec = temp_bc,
+        refresh_wall_forcing = state.fields.temperature.boundary_condition_set !== nothing || state.topography.config.enabled
     )
 
     vel_tor_cache = get_solver_erk2_cache!(
@@ -849,7 +866,8 @@ function integrate_solver_erk2_step!(state::SolverState{
             comp_cache,
             runtime.shtns_config,
             params.timestep;
-            bc_spec = comp_bc
+            bc_spec = comp_bc,
+            refresh_wall_forcing = state.fields.composition.boundary_condition_set !== nothing
         )
     end
 
@@ -872,6 +890,7 @@ function integrate_solver_erk2_step!(state::SolverState{
     # Recompute nonlinear terms on the staged fields before storing the accepted
     # ERK2 increment for each subsystem.
     compute_solver_nonlinear_terms!(state)
+    prepare_solver_boundaries!(state, state.time + params.timestep)
 
     store_solver_erk2_stage_nonlinear!(temp_buffers, state.fields.temperature.nonlinear)
     maybe_log_solver_erk2_stage_residual!(:temperature, temp_buffers, runtime.timestep_state.step)

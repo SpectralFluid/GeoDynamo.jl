@@ -76,7 +76,6 @@ Still planned after this stage:
 
 - `io.jl`
 - remaining replacement of the remaining backend helpers that still come from `GeoDynamo` modules
-- hybrid GPU execution through the CUDA/SHTnsKit extension path, with transforms on GPU and the rest of the solver state still CPU-backed
 
 Recent cleanup:
 
@@ -85,6 +84,7 @@ Recent cleanup:
 
 Current GPU-cache behavior:
 
+- single-rank shells use CUDA or Apple Metal for time integration, with host-side initialization and output
 - CPU SHTns configs eagerly build `SHTPlan` plus reusable transform output buffers
 - GPU SHTns configs record their transform device but intentionally skip those CPU-only caches
 - the solver GPU path therefore goes through the non-plan transform wrappers for GPU configs
@@ -93,7 +93,7 @@ Current GPU-cache behavior:
 - `with_gpu_backend(...)` now provides a scoped backend override for tests and alternate backend integrations, including a `scratch_zeros` hook for transform-workspace allocations, so fake or experimental GPU backends do not need to mutate package internals by hand
 - scalar scratch coefficient gather/scatter now routes through backend hooks on GPU-marked runtimes
 - vector scratch coefficient gather/store and vector component extract/store now also route through backend hooks on GPU-marked runtimes
-- the CUDA extension now registers explicit host-backed scratch callbacks for all of those hooks, so the real backend matches the solver API surface even though scratch state is not device-resident yet
+- the host solver uses host-backed scratch for these hooks. The single-device timestepper owns a separate device-resident workspace.
 
 The detailed migration plan lives in:
 

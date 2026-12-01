@@ -15,7 +15,7 @@
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-GeoDynamo.jl uses SHTnsKit 2.x, starting with 2.0.3, for spherical harmonic transforms. [SHTnsKit.jl](https://github.com/SpectralFluid/SHTnsKit.jl)
+GeoDynamo.jl supports SHTnsKit 2.x starting with 2.0.3, and SHTnsKit 3.x. Apple Metal transforms require 3.x. [SHTnsKit.jl](https://github.com/SpectralFluid/SHTnsKit.jl)
 
 ---
 
@@ -25,8 +25,8 @@ GeoDynamo.jl uses SHTnsKit 2.x, starting with 2.0.3, for spherical harmonic tran
 
     | Operation | Function |
     |:----------|:---------|
-    | Spectral → Physical | `shtnskit_synthesis!(config, alm, f)` |
-    | Physical → Spectral | `shtnskit_analysis!(config, f, alm)` |
+    | Spectral → Physical | `shtnskit_synthesis_inplace!(config, alm, f)` |
+    | Physical → Spectral | `shtnskit_analysis_inplace!(config, f, alm)` |
     | Check features | `get_shtnskit_version_info()` |
 
 ---
@@ -39,8 +39,8 @@ The `SHTnsKitConfig` struct holds all transform state:
 config = create_shtnskit_config(
     lmax = 63,              # Maximum spherical harmonic degree
     mmax = 63,              # Maximum order (defaults to lmax)
-    nlat = 96,              # Latitude grid points (≥ lmax + 2)
-    nlon = 192,             # Longitude grid points (≥ 2*lmax + 1)
+    nlat = 96,              # Latitude grid points (≥ lmax + 1)
+    nlon = 192,             # Longitude grid points (≥ 2*mmax + 1)
     nr = 32,                # Radial grid points
     optimize_decomp = true  # Optimize MPI decomposition
 )
@@ -92,11 +92,10 @@ shtnskit_analysis_inplace!(config, f, alm_out)
 ### Vector Fields (Toroidal-Poloidal)
 
 ```julia
-# Spectral (T,P) → Physical (vr, vθ, vφ)
-shtnskit_vector_synthesis!(toroidal, poloidal, vr, vtheta, vphi)
-
-# Physical → Spectral (T,P)
-shtnskit_vector_analysis!(vr, vtheta, vphi, toroidal, poloidal)
+velocity = model.velocity
+domain = model.state.runtime.outer_core_domain
+shtnskit_vector_synthesis!(velocity.toroidal, velocity.poloidal, velocity.velocity; domain)
+shtnskit_vector_analysis!(velocity.velocity, velocity.toroidal, velocity.poloidal; domain)
 ```
 
 ### QST Vector Fields
@@ -237,7 +236,7 @@ The filter is: `exp(-α * (l/lmax)^order)` where α is chosen so `filter(cutoff*
 
 ```julia
 # Truncate to lower resolution
-truncate_spectral_modes!(config, alm, lmax_new=31, mmax_new=31)
+truncate_spectral_modes!(config, alm, 31, 31)
 ```
 
 ---
@@ -275,6 +274,9 @@ These functions cache SHTnsKit configurations to avoid repeated setup overhead.
 
 ## Performance Tips
 
+For single-rank CPU runs the solver copies between compatible spectral layouts directly. Multi-rank runs use distributed transposes. On Metal and CUDA the shell solver batches scalar and tangential transforms across radial levels and reuses the physical velocity and magnetic field within a nonlinear stage. Timings for single-threaded CPU and Apple Metal runs, with matching Case 1 inputs, are available in the [timestep benchmark](@ref case1-performance).
+
+
 | Tip | Details |
 |:----|:--------|
 | Use in-place transforms | Reduce allocations with `_inplace!` variants |
@@ -301,20 +303,15 @@ validate_pencil_decomposition(config)
 
 ## Verification
 
-Verify that spherical harmonic transforms work correctly with a roundtrip test:
+The package tests exercise scalar and toroidal–poloidal round trips. Run the transform test from the repository root.
 
-```
-╭──────────────────────────────────────────────────────────────────────────────╮
-│                                                                              │
-│   $ julia --project test/shtnskit_roundtrip.jl                               │
-│                                                                              │
-╰──────────────────────────────────────────────────────────────────────────────╯
+```sh
+julia --project=. -e 'using GeoDynamo; include("test/shtnskit_roundtrip.jl")'
 ```
 
-This test validates:
+The [Metal hardware suite](@ref gpu-backend) also checks batched transforms on an odd longitude grid against an independent CPU evaluation.
 
-| Test | Description |
-|:-----|:------------|
+-----|:------------|
 | **Scalar roundtrip** | `spectral → physical → spectral` preserves coefficients |
 | **Vector roundtrip** | Toroidal-poloidal `synthesis → analysis` cycle |
 | **MPI consistency** | Distributed transforms match across ranks |
@@ -328,7 +325,7 @@ This test validates:
 
 | Category | Functions |
 |:---------|:----------|
-| **Scalar Transforms** | `shtnskit_synthesis!`, `shtnskit_analysis!`, `*_inplace!` variants |
+| **Scalar Transforms** | `shtnskit_synthesis_inplace!`, `shtnskit_analysis_inplace!` |
 | **Vector Transforms** | `shtnskit_vector_synthesis!`, `shtnskit_vector_analysis!`, `shtnskit_qst_*` |
 | **Energy Spectra** | `compute_*_energy_spectrum`, `compute_total_*_energy`, `compute_enstrophy` |
 | **Operators** | `spectral_gradient!`, `apply_horizontal_laplacian!`, `extract_*_coefficients` |

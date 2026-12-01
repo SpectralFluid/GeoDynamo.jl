@@ -16,14 +16,14 @@ function gpu_build_rhs_cb3_stage!(rr, ri, ur, ui, nr_, ni_, pr, pi_, Lur, Lui,
 end
 
 function _gpu_cb3_solve_field!(bundle, lin, lu, nr_, ni_, inv_stage_dt,
-        gamma, zeta, alpha, bw::Int; apply_bc::Bool = true)
+        gamma, zeta, alpha, bw::Int; apply_bc::Bool = true, work = nothing)
     # Explicit companion-CN term α·(L·u) over the current field.
-    Lur = similar(bundle.spec_r)
-    Lui = similar(bundle.spec_i)
+    Lur = gpu_scratch!(work, :cb3_Lur, bundle.spec_r)
+    Lui = gpu_scratch!(work, :cb3_Lui, bundle.spec_i)
     gpu_batched_banded_matvec_perl!(Lur, bundle.spec_r, lin, bw)
     gpu_batched_banded_matvec_perl!(Lui, bundle.spec_i, lin, bw)
-    rr = similar(bundle.spec_r)
-    ri = similar(bundle.spec_i)
+    rr = gpu_scratch!(work, :cb3_rr, bundle.spec_r)
+    ri = gpu_scratch!(work, :cb3_ri, bundle.spec_i)
     gpu_build_rhs_cb3_stage!(
         rr, ri,
         bundle.spec_r, bundle.spec_i,
@@ -33,12 +33,9 @@ function _gpu_cb3_solve_field!(bundle, lin, lu, nr_, ni_, inv_stage_dt,
         inv_stage_dt, gamma, zeta, alpha,
     )
     if apply_bc
-        # `get(::NamedTuple, k, default)` evaluates `default` EAGERLY even when
-        # the key exists — the old form allocated four discarded slice+`zero`
-        # temporaries every call. `haskey` + one shared zero buffer is non-eager
-        # (zbuf is materialized once and only when no key is missing it goes
-        # unused; behavior is identical: missing keys still see zeros).
-        zbuf = zero(@view bundle.spec_r[:, :, 1])
+        zbuf = if !all(k -> haskey(bundle, k), (:bc_in_r, :bc_in_i, :bc_out_r, :bc_out_i))
+            fill!(gpu_scratch!(work, :cb3_zero_wall, rr, (size(rr, 1), size(rr, 2))), zero(eltype(rr)))
+        end
         gpu_implicit_solve_field!(
             rr, ri, lu,
             haskey(bundle, :bc_in_r) ? bundle.bc_in_r : zbuf,
@@ -59,45 +56,32 @@ function _gpu_cb3_solve_field!(bundle, lin, lu, nr_, ni_, inv_stage_dt,
     return bundle
 end
 
-function _gpu_cb3_recover_poloidal!(P, W, ws, bw::Int)
-    T = eltype(P)
-    nr = size(P, 3)
-    Wp = copy(W)
-    Wp[:, :, 1] .= zero(T)
-    Wp[:, :, nr] .= zero(T)
-    Pt = similar(P)
-    gpu_batched_banded_solve!(Pt, Wp, ws.plu, bw)
-    rho1 = dropdims(sum(Pt .* reshape(ws.d1_inner, 1, 1, :); dims = 3); dims = 3)
-    rho2 = dropdims(sum(Pt .* reshape(ws.d1_outer, 1, 1, :); dims = 3); dims = 3)
-    M11 = reshape(@view(ws.M[1, 1, :]), :, 1); M12 = reshape(@view(ws.M[1, 2, :]), :, 1)
-    M21 = reshape(@view(ws.M[2, 1, :]), :, 1); M22 = reshape(@view(ws.M[2, 2, :]), :, 1)
-    det = @. M11 * M22 - M12 * M21
-    det = @. det + T(det == 0)
-    a1 = @. (-rho1 * M22 + rho2 * M12) / det
-    a2 = @. (-rho2 * M11 + rho1 * M21) / det
-    h1 = reshape(ws.h1, size(ws.h1, 1), 1, nr)
-    h2 = reshape(ws.h2, size(ws.h2, 1), 1, nr)
-    @. P = Pt + a1 * h1 + a2 * h2
-    P[1, :, :] .= zero(T)
-    return P
+# The stage RHS is disposable after solving the W equation.
+function _gpu_cb3_recover_poloidal!(P, W, split, bw, work)
+    W[:, :, 1] .= zero(eltype(W))
+    W[:, :, end] .= zero(eltype(W))
+    Pt = gpu_scratch!(work, :cb3_particular, P)
+    gpu_batched_banded_solve!(Pt, W, split.plu, bw)
+    return _gpu_correct_poloidal_endpoints!(P, Pt, split.d1_inner, split.d1_outer,
+        split.M, split.h1, split.h2)
 end
 
 function _gpu_cb3_poloidal_stage!(pol, nl_r, nl_i, stage, inv_stage_dt,
-        gamma, zeta, alpha, bw::Int)
+        gamma, zeta, alpha, bw::Int; work = nothing)
     ws = stage.wsplit
-    W_r = similar(pol.spec_r)
-    W_i = similar(pol.spec_i)
+    W_r = gpu_scratch!(work, :cb3_W_r, pol.spec_r)
+    W_i = gpu_scratch!(work, :cb3_W_i, pol.spec_i)
     gpu_batched_banded_matvec_perl!(W_r, pol.spec_r, ws.dpol, bw)   # W = D_pol·P
     gpu_batched_banded_matvec_perl!(W_i, pol.spec_i, ws.dpol, bw)
 
     # Explicit companion-CN term α·(Ek·D_pol)·W.
-    LW_r = similar(pol.spec_r)
-    LW_i = similar(pol.spec_i)
+    LW_r = gpu_scratch!(work, :cb3_LW_r, pol.spec_r)
+    LW_i = gpu_scratch!(work, :cb3_LW_i, pol.spec_i)
     gpu_batched_banded_matvec_perl!(LW_r, W_r, ws.wlin, bw)
     gpu_batched_banded_matvec_perl!(LW_i, W_i, ws.wlin, bw)
 
-    rr = similar(pol.spec_r)
-    ri = similar(pol.spec_i)
+    rr = gpu_scratch!(work, :cb3_rr, pol.spec_r)
+    ri = gpu_scratch!(work, :cb3_ri, pol.spec_i)
     T = eltype(rr)
     a = T(inv_stage_dt)
     g = T(gamma)
@@ -107,8 +91,8 @@ function _gpu_cb3_poloidal_stage!(pol, nl_r, nl_i, stage, inv_stage_dt,
     @. ri = a * W_i + al * LW_i + g * nl_i + z * pol.prev_nl_i
     gpu_batched_banded_solve!(rr, rr, ws.wlu, bw)
     gpu_batched_banded_solve!(ri, ri, ws.wlu, bw)
-    _gpu_cb3_recover_poloidal!(pol.spec_r, rr, ws, bw)
-    _gpu_cb3_recover_poloidal!(pol.spec_i, ri, ws, bw)
+    _gpu_cb3_recover_poloidal!(pol.spec_r, rr, ws, bw, work)
+    _gpu_cb3_recover_poloidal!(pol.spec_i, ri, ws, bw, work)
     return pol
 end
 
@@ -153,10 +137,9 @@ function gpu_cb3_solver_step!(state)
         has_mag = state.magnetic !== nothing
         has_comp = state.composition !== nothing
         work = get(state, :work, nothing)
-        # Pooled nl buffers, distinct per stage (the stage's solves consume them
-        # before the next stage; a unique tag keeps the pool keys non-aliasing).
+        # All nonlinear terms are consumed before the next stage starts.
         nl = _gpu_erk2_nl_arrays(state.velocity.tor.spec_r, has_mag, has_comp,
-            work, Symbol(:cb3_nl, stage_index))
+            work, :cb3_nl)
         _gpu_erk2_nonlinear_pass!(state, nl)
 
         _gpu_cb3_solve_field!(
@@ -169,7 +152,7 @@ function gpu_cb3_solver_step!(state)
             gamma,
             zeta,
             alpha,
-            bw,
+            bw; work,
         )
         _gpu_cb3_poloidal_stage!(
             state.velocity.pol,
@@ -180,7 +163,7 @@ function gpu_cb3_solver_step!(state)
             gamma,
             zeta,
             alpha,
-            bw,
+            bw; work,
         )
         if has_mag
             _gpu_cb3_solve_field!(
@@ -193,7 +176,7 @@ function gpu_cb3_solver_step!(state)
                 gamma,
                 zeta,
                 alpha,
-                bw;
+                bw; work,
                 apply_bc = false,
             )
             _gpu_cb3_solve_field!(
@@ -206,7 +189,7 @@ function gpu_cb3_solver_step!(state)
                 gamma,
                 zeta,
                 alpha,
-                bw;
+                bw; work,
                 apply_bc = false,
             )
         end
@@ -220,7 +203,7 @@ function gpu_cb3_solver_step!(state)
             gamma,
             zeta,
             alpha,
-            bw,
+            bw; work,
         )
         if has_comp
             _gpu_cb3_solve_field!(
@@ -233,7 +216,7 @@ function gpu_cb3_solver_step!(state)
                 gamma,
                 zeta,
                 alpha,
-                bw,
+                bw; work,
             )
         end
         _gpu_cb3_roll_stage_nl!(state, nl)

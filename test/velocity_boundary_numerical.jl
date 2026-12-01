@@ -3,8 +3,7 @@ using MPI
 
 # Numerical contract for the matrix-embedded velocity boundary conditions.
 #
-# The companion `velocity_boundary_static_checks.jl` only string-matches the
-# source to confirm the BC code *exists*. This file builds the real production
+# This file builds the real production
 # operators, solves a radial profile per spherical-harmonic degree, and asserts
 # the solved field actually *satisfies* each condition:
 #

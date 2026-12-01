@@ -91,7 +91,7 @@ MPI.Initialized() || MPI.Init()
     end
 
     @testset "GPU execution + GPU≈CPU parity (Phase-5m gate) [GPU-BOX]" begin
-        if !GeoDynamo.gpu_functional()
+        if !GeoDynamo.gpu_functional(:cuda)
             @test_skip "requires a functional CUDA GPU"
         else
             ctor, cpol = run_gpu(:cpu, true)

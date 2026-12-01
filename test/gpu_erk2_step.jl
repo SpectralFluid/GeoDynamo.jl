@@ -108,7 +108,7 @@ end
     end
 
     @testset "GPU execution: ERK2 on device [GPU-BOX]" begin
-        if !GeoDynamo.gpu_functional()
+        if !GeoDynamo.gpu_functional(:cuda)
             @test_skip "requires a functional CUDA GPU"
         else
             st = build_small_erk2_state()

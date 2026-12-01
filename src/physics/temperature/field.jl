@@ -95,7 +95,8 @@ mutable struct SHTnsTemperatureField{
 
     # Sources and boundary conditions
     internal_sources::Vector{T}        # Radial profile of heating
-    boundary_values::Matrix{T}         # [2, nlm] for ICB and CMB
+    boundary_values::Matrix{T}         # [2, nlm] real spectral wall data
+    boundary_values_imag::Matrix{T}
     bc_type_inner::Vector{Int}         # BC type for each mode at inner
     bc_type_outer::Vector{Int}         # BC type for each mode at outer
 
@@ -188,7 +189,7 @@ function create_shtns_temperature_field(::Type{T}, config::C,
     return SHTnsTemperatureField(
         temperature, gradient, spectral, nonlinear, prev_nonlinear,
         work_spectral, work_physical, advection_physical,
-        internal_sources, boundary_values,
+        internal_sources, boundary_values, spectral.boundary_values_imag,
         bc_type_inner, bc_type_outer,
         nothing, bcs.BoundaryInterpolationCache(T), Ref(1),  # boundary condition fields
         l_factors, config,
@@ -628,6 +629,7 @@ function set_boundary_conditions!(temp_𝔽::SHTnsTemperatureField{T};
     # Clear every mode first, then set only the mean mode: the previous loop started
     # at index 2, which left a stale value in slot 1 whenever (0,0) is not slot 1.
     fill!(temp_𝔽.boundary_values, zero(T))
+    fill!(temp_𝔽.boundary_values_imag, zero(T))
 
     # Set boundary values for l=0, m=0 mode (mean temperature).
     # `boundary_values` is SPECTRAL: every consumer reads this slot as the (0,0)

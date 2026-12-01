@@ -38,6 +38,12 @@ struct SpectralBoundaryCoefficients{T <: AbstractFloat}
     source_format::Symbol
 end
 
+struct ScalarWallSample{T}
+    physical::Matrix{T}
+    coefficients::Vector{Complex{T}}
+    truncation::NTuple{3,Int}
+end
+
 """
     BoundaryInterpolationCache{T}
 
@@ -53,6 +59,12 @@ mutable struct BoundaryInterpolationCache{T <: AbstractFloat}
     bc_source_format::Symbol
     bc_nlm::Int
     metadata::Dict{String, Any}
+    inner_sample::Union{Nothing,ScalarWallSample{T}}
+    outer_sample::Union{Nothing,ScalarWallSample{T}}
+end
+
+function BoundaryInterpolationCache{T}(re, im, loaded, source_file, format, nlm, metadata) where {T}
+    return BoundaryInterpolationCache{T}(re, im, loaded, source_file, format, nlm, metadata, nothing, nothing)
 end
 
 function BoundaryInterpolationCache(::Type{T} = Float64) where {T <: AbstractFloat}
@@ -67,6 +79,7 @@ function Base.empty!(cache::BoundaryInterpolationCache)
     cache.bc_source_file = ""
     cache.bc_source_format = :unknown
     cache.bc_nlm = 0
+    cache.inner_sample = cache.outer_sample = nothing
     empty!(cache.metadata)
     return cache
 end
@@ -313,6 +326,18 @@ function store_bc_in_field!(field, bc_coeffs::SpectralBoundaryCoefficients{T}) w
     cache = field.boundary_interpolation_cache
     _store_bc_in_cache!(cache, bc_coeffs)
     return field
+end
+
+# Use the same wall rows as the implicit solve when a file supplies the base data.
+function scalar_boundary_rows(field)
+    if hasproperty(field, :boundary_interpolation_cache)
+        cache = field.boundary_interpolation_cache
+        if cache isa BoundaryInterpolationCache && cache.bc_loaded &&
+           cache.bc_real !== nothing && cache.bc_imag !== nothing
+            return cache.bc_real, cache.bc_imag
+        end
+    end
+    return field.boundary_values, field.boundary_values_imag
 end
 
 function _store_bc_in_cache!(

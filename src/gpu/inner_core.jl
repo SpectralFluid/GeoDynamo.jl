@@ -126,7 +126,8 @@ Per-mode conducting-inner-core reconstruction: solve `M_ic S = b` with
 function gpu_reconstruct_inner_core!(S_new_r, S_new_i, S_old_r, S_old_i, g_r, g_i, ic; ws = nothing)
     nl, nm, _ = size(S_old_r)
     _gpu_ic_build_bic!(S_new_r, S_new_i, S_old_r, S_old_i, ic; ws)   # b into S_new
-    z = gpu_scratch!(ws, :ic_rz, g_r); fill!(z, zero(eltype(g_r)))      # inner BC = 0
+    z = gpu_scratch!(ws, :ic_rz, S_new_r, (nl, nm))
+    fill!(z, zero(eltype(z)))
     gpu_implicit_solve_field!(S_new_r, S_new_i, ic.lu_ic, z, z, g_r, g_i, ic.bw)  # outer BC = g
     return nothing
 end

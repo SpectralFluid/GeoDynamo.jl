@@ -29,7 +29,15 @@ mutable struct SolverTopographyState{T <: AbstractFloat}
     config::TopographyAPI.TopographyCouplingConfig
     data::Union{TopographyAPI.TopographyData{T}, Nothing}
     stefan::Union{TopographyAPI.StefanState{T}, Nothing}
+    derivative_workspaces::IdDict{Any,Any}
 end
+
+SolverTopographyState{T}(config, data, stefan) where {T} =
+    SolverTopographyState{T}(config, data, stefan, IdDict{Any,Any}())
+SolverTopographyState(config, data::TopographyAPI.TopographyData{T}, stefan) where {T} =
+    SolverTopographyState{T}(config, data, stefan)
+SolverTopographyState(config, ::Nothing, stefan::TopographyAPI.StefanState{T}) where {T} =
+    SolverTopographyState{T}(config, nothing, stefan)
 
 """
     SolverTimestepState
@@ -205,8 +213,7 @@ end
 
 function architecture_from_symbol(architecture::Symbol)
     architecture === :cpu && return CPU()
-    # `GPU()` binds the default functional backend and errors when CUDA is not
-    # loaded — never silently downgrade `:gpu` to a CPU-backed `GPU(nothing)`.
+    # Resolve the concrete backend before constructing any fields.
     architecture === :gpu && return GPU()
     throw(ArgumentError("architecture = $(architecture) must be :cpu or :gpu"))
 end
@@ -644,6 +651,7 @@ function apply_scalar_boundary_parameters!(field, boundary_conditions::BoundaryC
     fill!(field.bc_type_inner, solver_scalar_boundary_type(boundary_conditions.inner))
     fill!(field.bc_type_outer, solver_scalar_boundary_type(boundary_conditions.outer))
     fill!(field.boundary_values, zero(T))
+    fill!(field.boundary_values_imag, zero(T))
 
     mean_mode = get_mode_index(field.config, 0, 0)
     if mean_mode > 0

@@ -3,8 +3,7 @@ using MPI
 
 # Numerical contract for the matrix-embedded temperature boundary conditions.
 #
-# The companion `temperature_boundary_static_checks.jl` only string-matches the
-# source. This file builds the real production operators, solves a radial
+# This file builds the real production operators, solves a radial
 # profile per spherical-harmonic degree, and asserts the solved field actually
 # *satisfies* each condition (codes 1–4 = DD / DN / ND / NN):
 #

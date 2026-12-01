@@ -88,15 +88,13 @@ end
 """
     FileIC(file_path::String)
 
-Load initial conditions from a NetCDF file.
+Load the spectral coefficients of one field from a NetCDF file written by
+[`save_initial_conditions`](@ref) or a file with the same variables and dimensions.
+The keyword passed to `set!` selects the field. Scalar fields use one real/imaginary
+pair. Velocity and magnetic fields each use a pair for each of their two potentials.
 
-The file is read by `InitialConditions.load_initial_conditions!(field, field_type,
-file_path)`.  Note that full NetCDF I/O is not yet implemented in the underlying
-module; at runtime a warning is printed and an analytical fallback is used instead.
-
-`field_type` is inferred automatically from the `field` symbol passed to
-`set_initial_condition!` (`:velocity`, `:temperature`, `:magnetic`, or
-`:composition`).
+For a full simulation restart, pass the checkpoint directory to `Simulation`
+with `restart_from`.
 """
 struct FileIC
     file_path::String
@@ -250,11 +248,6 @@ end
 
 # --- FileIC --------------------------------------------------------------------
 #
-# `load_initial_conditions!(field, field_type, file_path)` accepts a `field_type`
-# Symbol as its second argument, so we forward the `field` symbol directly.
-# At the time of writing, NetCDF loading is not yet implemented in the underlying
-# module; `load_initial_conditions!` will warn and fall back to an analytical
-# profile.
 
 function _apply_initial_condition!(
         model::GeodynamoModel,

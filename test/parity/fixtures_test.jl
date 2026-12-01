@@ -61,7 +61,7 @@ using .ParityFixtures
         # leaves, and an exact count is the cheapest tripwire for that
         # regressing unnoticed.
         #
-        # 176 is THREAD-INDEPENDENT — verified at 1, 2 and 4 threads on both
+        # The original 176 entries were thread-independent — verified at 1, 2 and 4 threads on both
         # Julia 1.11.1 and 1.12.6. It was briefly 191, which held only at one
         # thread: the walk then included fields.velocity.velocity_workspace,
         # 15 per-thread scratch buffers that grew to 60 entries at 2 threads
@@ -69,7 +69,10 @@ using .ParityFixtures
         # and this assertion failed. velocity_workspace is now in SKIP_FIELDS —
         # see the rationale there. If this number moves again, find out WHY
         # before touching it.
-        @test length(names) == 176
+        # The two scalar fields now also expose their imaginary wall coefficients.
+        @test any(endswith("temperature.boundary_values_imag"), names)
+        @test any(endswith("composition.boundary_values_imag"), names)
+        @test length(names) == 178
     end
 
     @testset "matrices are well formed" begin

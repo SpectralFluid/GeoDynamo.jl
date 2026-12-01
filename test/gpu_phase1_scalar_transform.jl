@@ -64,7 +64,7 @@ import SHTnsKit
     end
 
     @testset "GPU execution + GPU≈CPU parity (Phase-1 gate) [GPU-BOX]" begin
-        if !GeoDynamo.gpu_functional()
+        if !GeoDynamo.gpu_functional(:cuda)
             @test_skip "requires a functional CUDA GPU"
         else
             # Build identical content on CPU (Array) and GPU (CuArray) fields.

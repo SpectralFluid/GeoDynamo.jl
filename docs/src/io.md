@@ -1,13 +1,17 @@
 # Data Output & Restart Files
 
-GeoDynamo.jl provides a parallel NetCDF-based I/O system using MPI-IO. All ranks write concurrently to a single shared file per timestep via `NCDatasets.jl` with parallel HDF5. The system handles simulation snapshots, restart files, diagnostics, and boundary condition data.
+Attach a `FieldWriter` to a `Simulation` to save selected fields, or a `CheckpointWriter` to save the state needed by a later job. All MPI ranks contribute to one shared NetCDF file per scheduled write. The output directory and schedule belong to the writer.
 
-!!! tip "Quick Start"
-    ```julia
-    config = default_config(precision=Float64)
-    tracker = create_time_tracker(config, 0.0)
-    write_fields!(fields, tracker, metadata, config, shtns_config, pencils)
-    ```
+```julia
+history = FieldWriter("history"; schedule=IterationInterval(100),
+                      fields=[:velocity, :magnetic, :temperature])
+checkpoints = CheckpointWriter("checkpoints"; schedule=IterationInterval(500))
+sim = Simulation(model; Δt=1e-5, stop_iteration=1000,
+                 output_writers=(history, checkpoints))
+run!(sim)
+```
+
+For the full two-job workflow, see [Saving and restarting a simulation](@ref checkpoint-restart).
 
 ---
 
@@ -48,7 +52,7 @@ GeoDynamo.jl provides a parallel NetCDF-based I/O system using MPI-IO. All ranks
 
 ## OutputConfig
 
-The `OutputConfig` struct controls all aspects of data output.
+The lower-level `write_fields!` and `write_restart!` functions accept an `OutputConfig`. The scheduled writers above construct their own configs and write floating-point data as `Float64`.
 
 ### Creating Configurations
 
@@ -56,8 +60,8 @@ The `OutputConfig` struct controls all aspects of data output.
 # Method 1: From defaults
 config = default_config(precision=Float64)
 
-# Method 2: From simulation parameters
-config = output_config_from_parameters()
+# Use explicit output parameters
+config = output_config_from_parameters(output_precision=:float64, output_interval=0.2)
 
 # Method 3: Modify existing config
 config = with_output_precision(config, Float32)
@@ -74,7 +78,7 @@ config = with_output_precision(config, Float32)
 | `include_grid` | Bool | `true` | Include coordinate arrays |
 | `include_diagnostics` | Bool | `true` | Include diagnostic scalars |
 | `output_precision` | DataType | `Float64` | Precision for field data |
-| `spectral_lmax_output` | Int | `-1` | Max ℓ to output (-1 = all) |
+| `spectral_lmax_output` | Int | `-1` | Reserved for spectral truncation. The writer currently saves all represented modes. |
 | `overwrite_files` | Bool | `true` | Allow overwriting existing files. A filename collision raises an error when set to `false`. |
 | `output_interval` | Float64 | `0.1` | Time between snapshots |
 | `restart_interval` | Float64 | `1.0` | Time between restarts |
@@ -83,16 +87,7 @@ config = with_output_precision(config, Float32)
 
 ### Output Space Modes
 
-```julia
-@enum OutputSpace begin
-    MIXED_FIELDS      # Spectral for velocity/magnetic, physical for T/C
-    PHYSICAL_ONLY     # All fields in physical (θ, φ, r) space
-    SPECTRAL_ONLY     # All fields in spectral (l, m, r) space
-end
-```
-
-!!! tip "Recommended Mode"
-    `MIXED_FIELDS` balances compact spectral storage for divergence-free fields with intuitive physical representation for scalars.
+The default `GeoDynamo.MIXED_FIELDS` writes physical temperature and composition and the available spectral components, including the velocity and magnetic potentials. `GeoDynamo.PHYSICAL_ONLY` selects the available physical scalars. `GeoDynamo.SPECTRAL_ONLY` selects the available spectral coefficients. Velocity and magnetic components on the physical grid require vector synthesis from the potentials.
 
 ---
 
@@ -100,7 +95,7 @@ end
 
 ### Naming Convention
 
-All ranks write to a single shared file per timestep:
+Each writer numbers its files in order of writes. The number in a filename counts outputs. The NetCDF `step` and `time` variables identify the simulation state.
 ```
 {prefix}_{geometry}_{type}_{N}.nc
 ```
@@ -123,15 +118,14 @@ NetCDF File Structure
 │   ├── r             (nr)
 │   ├── spectral_mode (nlm)
 │   ├── time          (1)
-│   ├── scalar        (1)
-│   └── meta          (1)
+│   └── scalar        (1, when diagnostics are present)
 │
 ├── Coordinate Variables
 │   ├── theta[theta]        : Colatitude (radians, 0 to π)
 │   ├── phi[phi]            : Longitude (radians, 0 to 2π)
 │   ├── r[r]                : Radial coordinate (dimensionless)
-│   ├── l_values[spectral]  : Spherical harmonic degree
-│   ├── m_values[spectral]  : Spherical harmonic order
+│   ├── l_values[spectral_mode]  : Spherical harmonic degree
+│   ├── m_values[spectral_mode]  : Spherical harmonic order
 │   ├── time[time]          : Simulation time
 │   └── step[time]          : Timestep number
 │
@@ -140,12 +134,12 @@ NetCDF File Structure
 │   └── composition[theta,phi,r]
 │
 ├── Spectral Fields (MIXED_FIELDS or SPECTRAL_ONLY)
-│   ├── velocity_toroidal_real[spectral,r]
-│   ├── velocity_toroidal_imag[spectral,r]
-│   ├── velocity_poloidal_real[spectral,r]
-│   ├── velocity_poloidal_imag[spectral,r]
-│   ├── magnetic_toroidal_real[spectral,r]
-│   ├── magnetic_poloidal_real[spectral,r]
+│   ├── velocity_toroidal_real[spectral_mode,r]
+│   ├── velocity_toroidal_imag[spectral_mode,r]
+│   ├── velocity_poloidal_real[spectral_mode,r]
+│   ├── velocity_poloidal_imag[spectral_mode,r]
+│   ├── magnetic_toroidal_real[spectral_mode,r]
+│   ├── magnetic_poloidal_real[spectral_mode,r]
 │   └── (optional) temperature_spectral_*, composition_spectral_*
 │
 ├── Diagnostics
@@ -165,13 +159,10 @@ NetCDF File Structure
 
 The grid file (`{prefix}_{geometry}_grid.nc`) is written once by rank 0 and contains:
 
-- Full coordinate arrays at highest precision
-- Gauss-Legendre quadrature weights
+- Coordinate arrays at the configured output precision
+- Gauss-Legendre quadrature weights when supplied by the transform configuration
 - SHTnsKit configuration metadata
 - Grid type descriptors
-
-!!! note
-    This allows post-processing tools to reconstruct the full grid without duplicating coordinates in every history file.
 
 ---
 
@@ -189,7 +180,7 @@ if should_output_now(tracker, current_time, config)
 end
 
 # Query next output time for adaptive timestep
-dt_to_output = time_to_next_output(tracker, current_time, config)
+dt_to_output = GeoDynamo.time_to_next_output(tracker, current_time, config)
 ```
 
 ### TimeTracker Fields
@@ -208,7 +199,7 @@ dt_to_output = time_to_next_output(tracker, current_time, config)
 
 ```julia
 # Adjust timestep to hit exact output times
-time_to_next = time_to_next_output(tracker, t, config)
+time_to_next = GeoDynamo.time_to_next_output(tracker, t, config)
 if 0 < time_to_next < dt
     dt = time_to_next  # Shorten step to hit output exactly
 end
@@ -218,39 +209,11 @@ end
 
 ## Writing Simulation Data
 
-### Main Output Function
+### Low-level field output
 
-```julia
-function write_fields!(
-    fields::Dict{String,Any},
-    tracker::TimeTracker,
-    metadata::Dict{String,Any},
-    config::OutputConfig = output_config_from_parameters(),
-    shtns_config::Union{SHTnsKitConfig,Nothing} = nothing,
-    pencils::Union{NamedTuple,Nothing} = nothing
-) -> Bool
-```
+The scheduled `FieldWriter` selects fields from the model for you. If you are implementing your own writer, the dictionary overload takes `fields`, a `TimeTracker`, metadata and an `OutputConfig`. Pass the transform configuration and pencil decomposition for distributed fields. The metadata supplies `current_time` and `current_step` for each snapshot.
 
-Returns `true` if output was written.
-
-### Field Data Format
-
-```julia
-fields = Dict(
-    # Physical space fields (θ × φ × r arrays)
-    "temperature" => Array{Float64,3}(nlat, nlon, nr),
-    "composition" => Array{Float64,3}(nlat, nlon, nr),
-
-    # Spectral fields (real/imag pairs)
-    "velocity_toroidal" => Dict(
-        "real" => Array{Float64,3}(lmax + 1, mmax + 1, nr),
-        "imag" => Array{Float64,3}(lmax + 1, mmax + 1, nr)
-    ),
-    "velocity_poloidal" => Dict("real" => ..., "imag" => ...),
-    "magnetic_toroidal" => Dict("real" => ..., "imag" => ...),
-    "magnetic_poloidal" => Dict("real" => ..., "imag" => ...)
-)
-```
+Physical scalar entries such as `fields["temperature"]` hold a local `(theta, phi, r)` array. Spectral entries such as `fields["velocity_toroidal"]` contain `"real"` and `"imag"` arrays in local spectral-pencil order. The writer packs these coefficients into the global `(spectral_mode, r)` NetCDF variables. [Writer API](api/solver.md)
 
 ### Metadata Dictionary
 
@@ -271,39 +234,44 @@ metadata = Dict{String,Any}(
 
 ## Restart Files
 
-### Writing Restarts
+### [Saving and restarting a simulation](@id checkpoint-restart)
 
-Restart files are automatically written at `restart_interval` using parallel I/O:
-
-```julia
-write_restart!(fields, tracker, metadata, config, pencils)
-```
-
-Solver checkpoints store the active fields, the previous nonlinear terms, the radial heat and composition sources, and the simulation clock. Conducting-core runs also store both magnetic potentials on the separate `r_inner` grid. Checkpoints use Float64 and include the output counters and grid-file flag. A standalone `CheckpointWriter` creates its output directory on first use.
-
-Older checkpoints load with the sources configured on the model. The solver initializes the multistep history on the next step. For older conducting-core checkpoints, the reader emits a warning and initializes the missing interior potentials to zero.
-
-### Reading Restarts
+Define the model and writers in a setup file shared by both jobs. Each call to `build_model()` creates a fresh model with the same grid, physical parameters, boundary conditions and timestepper configuration. Choose a persistent checkpoint directory visible to every rank.
 
 ```julia
-# From directory (finds most recent restart)
-restart_data, metadata = read_restart!(tracker, "output", target_time, config, pencils)
+using GeoDynamo
 
-# From specific file
-restart_data, metadata = _load_restart_file(filepath, tracker, config; pencils=pencils)
-
-# Access fields (each rank gets its local slice)
-temperature = restart_data["temperature"]       # local θ×φ×r slice
-velocity_tor = restart_data["velocity_toroidal"] # local lm×r slice
-
-# Access simulation state
-t = metadata["current_time"]
-step = metadata["current_step"]
+build_model() = GeodynamoModel(SphericalShellGrid(lmax=8, nr=17);
+                               Ek=0.01, Ra=100, include_magnetic=true)
+directory = "checkpoints"
+writers() = (CheckpointWriter(directory; schedule=IterationInterval(2)),)
 ```
 
-!!! tip "Restart Tips"
-    - Set `restart_interval` longer than `output_interval` unless frequent checkpointing is needed
-    - All ranks open the restart file collectively; each reads only its local pencil slice
+In the first job, initialize the fields and run three steps. The writer creates `checkpoints/geodynamo_shell_restart_1.nc` at iteration 2.
+
+```julia
+model = build_model()
+set!(model; velocity=RandomPerturbation(amplitude=1e-3, lmax=3, seed=7),
+            magnetic=AnalyticIC(:dipole; amplitude=0.01))
+sim = Simulation(model; Δt=1e-5, stop_iteration=3, output_writers=writers())
+run!(sim)
+```
+
+In the next job, load the shared setup and pass the **directory** to `restart_from`. A fresh model selects the matching file with the newest modification time. A later absolute `stop_iteration` lets the calculation advance. Attaching the writer again continues checkpoint numbering in the same directory.
+
+```julia
+resumed = Simulation(build_model(); Δt=1e-5, stop_iteration=5,
+                     restart_from=directory, output_writers=writers())
+@assert resumed.model.clock.iteration == 2
+run!(resumed)
+@assert resumed.model.clock.iteration == 5
+```
+
+The checkpoint stores the active spectral fields, scalar source profiles, previous nonlinear terms, previous timestep, simulation time and iteration, and output counters. Conducting-core runs also save both magnetic potentials on the inner radial grid. Callbacks, writer definitions and static model settings come from the new job. Model construction initializes MPI through GeoDynamo's communicator. Restart reads and checkpoint writes are collective, including for a single rank.
+
+The same workflow supports single-rank Metal shell runs. Use a GPU grid in the shared setup and `gpu_sync=:output` in both simulations. The writer synchronizes the device fields before saving them. In a degree-32 Case 1 check with 49 radial points, fresh CPU and Metal processes resumed at iteration 41. At iteration 44 each matched the fields, CNAB2 history and clock of its respective uninterrupted run exactly.
+
+Older checkpoint schemas use the scalar sources configured on the model and rebuild the multistep history on the next step. When a legacy conducting-core checkpoint lacks the interior potentials, the reader warns and initializes those potentials to zero.
 
 ---
 
@@ -374,16 +342,15 @@ boundary_temperature.nc
 
 ### Automatic Diagnostics
 
-Each output file includes computed diagnostics:
+History files include diagnostics for the selected fields when diagnostics are enabled.
 
 **Scalar Field Statistics:**
 
 | Diagnostic | Description |
 |:-----------|:------------|
-| `diag_temp_mean` | Volume-averaged temperature |
+| `diag_temp_mean` | Mean over grid samples |
 | `diag_temp_std` | Temperature standard deviation |
 | `diag_temp_min`, `diag_temp_max` | Temperature extrema |
-| `diag_temp_radial_variation` | Radial temperature variation |
 
 **Spectral Field Diagnostics:**
 
@@ -396,49 +363,23 @@ Each output file includes computed diagnostics:
 | `diag_{field}_spectral_centroid` | Energy-weighted mean degree |
 | `diag_{field}_low_mode_fraction` | Energy fraction in ℓ ≤ 10 |
 
-### Custom Diagnostics
+### Run-time diagnostics
 
-```julia
-function compute_diagnostics(fields::Dict{String,Any}, field_info::FieldInfo)
-    diagnostics = Dict{String, Float64}()
-
-    if haskey(fields, "temperature")
-        T = fields["temperature"]
-        diagnostics["temp_nusselt"] = compute_nusselt(T, field_info)
-    end
-
-    return diagnostics
-end
-```
+Use a scheduled callback to record additional diagnostics. The callback receives the simulation and can read its model and clock. [Solver API](api/solver.md)
 
 ---
 
-## MPI Parallel I/O
+## [MPI Parallel I/O](@id parallel-netcdf-io)
 
 ### How It Works
 
 All MPI ranks collectively open a single NetCDF file using parallel HDF5 (MPI-IO). Each rank writes only its local pencil slice at the correct global offset. No data gathering is required.
 
-```julia
-# File is opened collectively by all ranks
-ds = NCDataset(filename, "c"; comm=comm, info=MPI.Info())
-
-# Each rank writes its portion using pencil ranges
-θ_range = range_local(pencils.r, 1)   # local theta indices in global array
-φ_range = range_local(pencils.r, 2)   # local phi indices in global array
-ds["temperature"][θ_range, φ_range, :] = local_temperature
-
-mode_indices = local_spectral_mode_indices(shtns_config) # local spectral mode indices
-r_range = range_local(pencils.spec, 3)                    # local radial indices
-write_local_spectral_coefficients!(ds["velocity_toroidal_real"], mode_indices, r_range, local_vel_tor_real)
-```
-
-### Pencil-to-Global Index Mapping
-
-| Field Type | Pencil | Local Dims | Write Pattern |
-|:-----------|:-------|:-----------|:--------------|
-| Temperature/Composition | `pencils.r` | r local, (θ,φ) distributed | `ds["temperature"][θ_range, φ_range, :]` |
-| Spectral fields | `pencils.spec` | (lm, r) distributed | `ds["vel_tor_real"][lm_range, r_range]` |
+| Field | In-memory ownership | NetCDF layout |
+|:------|:--------------------|:--------------|
+| Temperature and composition | The physical pencil splits latitude and radius. Longitude is local. | `(theta, phi, r)` |
+| Spectral potentials | Each rank owns a block of degrees and orders and the full radial profile for those modes. | `(spectral_mode, r)`, with `l_values` and `m_values` identifying each row |
+| Conducting inner-core potentials | The same angular ownership on the inner radial grid. | `(spectral_mode, r_inner)` in checkpoints |
 
 ### Runtime Check
 
@@ -471,15 +412,6 @@ success, missing, info = verify_all_ranks_wrote(
 
 ## Post-Processing Tools
 
-### Spectral to Physical Conversion
-
-```bash
-julia --project extras/spectral_to_physical.jl \
-    --input output \
-    --output physical \
-    --precision Float64
-```
-
 ### File Analysis Utilities
 
 ```julia
@@ -487,7 +419,7 @@ julia --project extras/spectral_to_physical.jl \
 times = get_time_series("output")
 
 # Get file information
-info = get_file_info("geodynamo_shell_hist_1.nc")
+info = GeoDynamo.get_file_info("output/geodynamo_shell_hist_1.nc")
 println("Time: $(info["time"]), Step: $(info["step"])")
 println("Dimensions: $(info["dimensions"])")
 println("Variables: $(info["variables"])")
@@ -525,25 +457,11 @@ end
 | Float64 | 8 | 100% |
 | Float32 | 4 | 50% |
 
-!!! tip "Recommendation"
-    Use `Float32` for history files, `Float64` for restart files:
-
-    ```julia
-    history_config = with_output_precision(default_config(), Float32)
-    restart_config = with_output_precision(default_config(), Float64)
-    ```
-
-### Memory-Efficient Output
-
-For large arrays, the system automatically uses optimized copying:
+With the lower-level output interface, you can choose a precision for each configuration.
 
 ```julia
-if length(data) > 10000
-    data_out = similar(data, output_precision)
-    copyto!(data_out, data)  # Efficient in-place conversion
-else
-    data_out = output_precision.(data)  # Direct broadcast
-end
+history_config = with_output_precision(default_config(), Float32)
+restart_config = with_output_precision(default_config(), Float64)
 ```
 
 ---
@@ -555,7 +473,7 @@ end
 ```julia
 # Check directory exists and is writable
 mkpath(config.output_dir)
-@assert isdir(config.output_dir) && iswritable(config.output_dir)
+@assert isdir(config.output_dir)
 
 # Verify parallel HDF5 is available
 check_parallel_netcdf_support(MPI.COMM_WORLD)
@@ -585,84 +503,7 @@ if any(isnan, temperature)
 end
 ```
 
-### Debug Mode
-
-```julia
-# Enable verbose output
-ENV["GEODYNAMO_IO_DEBUG"] = "true"
-
-# Check each rank's status
-rank = MPI.Comm_rank(MPI.COMM_WORLD)
-println("Rank $rank: Writing to $(config.output_dir)")
-```
-
----
-
-## Complete Example
-
-```julia
-using GeoDynamo
-using MPI
-
-MPI.Init()
-
-# Configuration
-config = OutputConfig(
-    MIXED_FIELDS,       # output space mode
-    "./output",         # output directory
-    "dynamo",           # filename prefix
-    true, true, true,   # metadata, grid, diagnostics
-    Float32,            # output precision
-    -1,                 # all spectral modes
-    true,               # overwrite files
-    0.05, 0.5,          # output, restart intervals
-    10.0, 1e-12         # max time, tolerance
-)
-
-# Verify parallel HDF5 support (call once at startup)
-check_parallel_netcdf_support(MPI.COMM_WORLD)
-
-# Initialize tracker
-tracker = create_time_tracker(config, 0.0)
-t, dt, step = 0.0, 0.001, 0
-
-# Simulation loop
-while t < 2.0
-    t += dt
-    step += 1
-
-    # ... physics update ...
-
-    # Prepare output data
-    fields = Dict(
-        "temperature" => T_physical,
-        "velocity_toroidal" => Dict("real" => vT_real, "imag" => vT_imag),
-        "velocity_poloidal" => Dict("real" => vP_real, "imag" => vP_imag),
-        "magnetic_toroidal" => Dict("real" => bT_real, "imag" => bT_imag),
-        "magnetic_poloidal" => Dict("real" => bP_real, "imag" => bP_imag)
-    )
-
-    metadata = Dict{String,Any}(
-        "current_time" => t,
-        "current_step" => step,
-        "current_dt" => dt
-    )
-
-    # Time-based output
-    if write_fields!(fields, tracker, metadata, config, shtns_config, pencils)
-        rank = MPI.Comm_rank(MPI.COMM_WORLD)
-        rank == 0 && println("Output at t=$t")
-    end
-
-    # Adaptive timestep for exact output times
-    dt_next = time_to_next_output(tracker, t, config)
-    if 0 < dt_next < dt
-        dt = dt_next
-    end
-end
-
-MPI.Finalize()
-```
+For a runnable simulation with scheduled output, follow the [checkpoint example](@ref checkpoint-restart). Run multi-rank jobs with a shared output directory and the [process grid](getting-started.md#Running-with-MPI) configured on every rank.
 
 ---
 
@@ -672,5 +513,5 @@ MPI.Finalize()
 |:-----|:---------|
 | Configure simulation parameters | [Configuration & Parameters](configuration.md) |
 | Understand time integration | [Time Integration](timestepping.md) |
-| Set up boundary conditions | [Boundary Topography](topography.md) |
+| Set up boundary conditions | [Boundary Conditions](boundary-conditions.md) |
 | Contribute to development | [Developer Guide](developer.md) |
